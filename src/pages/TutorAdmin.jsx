@@ -156,9 +156,6 @@ const shouldIgnoreZeroEmptyRecord = (record) => {
   return isZeroPct && isZeroRaw && isZeroAttended;
 };
 
-// Jumlah siswa seharusnya:
-// - Ambil angka utama dari students_raw atau students_count jika > 0
-// - Jika terbaca 0 (misal "0(0)" karena siswa di-expelled) namun ada siswa hadir (attended >= 1), anggap minimal attended (1)
 const parseExpectedStudentsCount = (r) => {
   const rawCount = parseLeadingInt(r.students_raw);
   if (rawCount > 0) return rawCount;
@@ -294,7 +291,10 @@ const resolveLessonTitle = (row, groupTitle = '', lessonNumber = null) => {
 const parseIsoDate = (rawVal) => {
   if (!rawVal) return null;
   if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
-    return rawVal.toISOString().slice(0, 10);
+    const yyyy = rawVal.getFullYear();
+    const mm = String(rawVal.getMonth() + 1).padStart(2, '0');
+    const dd = String(rawVal.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
   }
   const str = String(rawVal).replace(/\u00a0/g, ' ').trim();
   const dotOrSlashMatch = str.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
@@ -302,14 +302,14 @@ const parseIsoDate = (rawVal) => {
     const dd = dotOrSlashMatch[1].padStart(2, '0');
     const mm = dotOrSlashMatch[2].padStart(2, '0');
     const yyyy = dotOrSlashMatch[3];
-    return `yyyy-{mm}-${dd}`;
+    return `${yyyy}-${mm}-${dd}`;
   }
   const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
     const yyyy = ymdMatch[1];
     const mm = ymdMatch[2].padStart(2, '0');
     const dd = ymdMatch[3].padStart(2, '0');
-    return `yyyy-{mm}-${dd}`;
+    return `${yyyy}-${mm}-${dd}`;
   }
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
@@ -323,7 +323,7 @@ const parseLessonTime = (rawTime, rawDatetime) => {
   const match = source.match(/(\d{1,2}:\d{2})/);
   if (!match) return null;
   const [hh, mm] = match[1].split(':');
-  return `hh.padStart(2,'0'):{mm}`;
+  return `${hh.padStart(2, '0')}:${mm}`;
 };
 
 const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
@@ -333,13 +333,13 @@ const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
     const yyyy = rawDatetime.getFullYear();
     const hh = String(rawDatetime.getHours()).padStart(2, '0');
     const min = String(rawDatetime.getMinutes()).padStart(2, '0');
-    return `dd.{mm}.${yyyy} hh:{min}`;
+    return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
   }
   const dtStr = String(rawDatetime || '').trim();
   if (dtStr) return dtStr;
   if (isoDate && lessonTime) {
     const [yyyy, mm, dd] = isoDate.split('-');
-    return `dd.{mm}.${yyyy} ${lessonTime}`;
+    return `${dd}.${mm}.${yyyy} ${lessonTime}`;
   }
   if (isoDate) return isoDate;
   return null;
@@ -640,12 +640,18 @@ export default function TutorAdmin() {
           const lessonTime = parseLessonTime(rawTime, rawDatetime || rawDate);
           const lessonDatetime = formatLessonDatetime(rawDatetime, isoDate, lessonTime);
 
+          const rawYear = Number(pickCell(row, ['lesson_year', 'year', 'Year']));
+          const rawMonth = Number(pickCell(row, ['lesson_month', 'month', 'Month']));
+
           const lessonYear =
-            Number(pickCell(row, ['lesson_year', 'year', 'Year'])) ||
-            (dateParts[0] ? Number(dateParts[0]) : Number(selectedYear) || 2026);
+            (!Number.isNaN(rawYear) && rawYear > 0 ? rawYear : null) ||
+            (dateParts[0] && !Number.isNaN(Number(dateParts[0])) ? Number(dateParts[0]) : null) ||
+            (selectedYear !== 'all' ? Number(selectedYear) : 2026);
+
           const lessonMonth =
-            Number(pickCell(row, ['lesson_month', 'month', 'Month'])) ||
-            (dateParts[1] ? Number(dateParts[1]) : Number(selectedMonth) || 11);
+            (!Number.isNaN(rawMonth) && rawMonth >= 1 && rawMonth <= 12 ? rawMonth : null) ||
+            (dateParts[1] && !Number.isNaN(Number(dateParts[1])) ? Number(dateParts[1]) : null) ||
+            (selectedMonth !== 'all' ? Number(selectedMonth) : 12);
 
           const rawWeekLabel = String(
             pickCell(row, ['week_label', 'Week Label', 'Week', 'week'])
@@ -678,7 +684,7 @@ export default function TutorAdmin() {
           ]);
           const lessonNumber =
             lessonNumberRaw !== '' && !Number.isNaN(Number(lessonNumberRaw))
-              ? Number(lessonNumberRaw)
+              ? Math.round(Number(lessonNumberRaw))
               : null;
 
           const lessonTitle = resolveLessonTitle(row, groupTitle, lessonNumber);
@@ -756,9 +762,9 @@ export default function TutorAdmin() {
             group_id: groupId || null,
             group_title: groupTitle || null,
             attendance_pct: Math.round(statusPct),
-            students_count: expectedStudents,
+            students_count: Math.round(expectedStudents),
             students_raw: studentsRaw || null,
-            students_attended: studentsAttended,
+            students_attended: Math.round(studentsAttended),
             lesson_teacher: lessonTeacher || null,
             group_type: groupTypeValue || null,
             course: courseValue || null,
@@ -771,21 +777,26 @@ export default function TutorAdmin() {
         })
         .filter((r) => r && !shouldIgnoreZeroEmptyRecord(r));
 
-      if (mappedRows.length === 0) {
+      // Deduplicate by unique_key so PostgreSQL ON CONFLICT doesn't reject duplicate keys in one batch
+      const dedupedRows = Array.from(
+        new Map(mappedRows.map((item) => [item.unique_key, item])).values()
+      );
+
+      if (dedupedRows.length === 0) {
         toast.warning('No valid schedule rows matched the expected columns');
         return;
       }
 
       const chunkSize = 500;
-      for (let i = 0; i < mappedRows.length; i += chunkSize) {
-        const chunk = mappedRows.slice(i, i + chunkSize);
+      for (let i = 0; i < dedupedRows.length; i += chunkSize) {
+        const chunk = dedupedRows.slice(i, i + chunkSize);
         const { error } = await supabase
           .from('BoScheduleRecord')
           .upsert(chunk, { onConflict: 'unique_key' });
         if (error) throw error;
       }
 
-      toast.success(`Imported ${mappedRows.length} BO schedule rows successfully`);
+      toast.success(`Imported ${dedupedRows.length} BO schedule rows successfully`);
       setImportModalOpen(false);
       setSelectedImportFile(null);
       setParsedPreviewCount(0);
@@ -908,7 +919,7 @@ export default function TutorAdmin() {
 
     filteredSchedules.forEach((r) => {
       const cName = getCourseLabel(r);
-      const classKey = r.group_id || r.group_title || r.group_code || `cName-{r.lesson_teacher}-${r.id}`;
+      const classKey = r.group_id || r.group_title || r.group_code || `${cName}-${r.lesson_teacher}-${r.id}`;
       const kids = parseExpectedStudentsCount(r);
       const conductedFlag = isLessonConducted(r);
 
@@ -1167,10 +1178,10 @@ export default function TutorAdmin() {
       const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
       const summaryRows = [
-        { Metric: 'Lessons Conducted', Value: scheduleMetrics.conductedCount, Detail: `Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)` },
-        { Metric: 'Student Attendance', Value: `scheduleMetrics.attendancePct%`,Detail:`{scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended` },
+        { Metric: 'Lessons Conducted', Value: scheduleMetrics.conductedCount, Detail: `Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)` },
+        { Metric: 'Student Attendance', Value: `${scheduleMetrics.attendancePct}%`, Detail: `${scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended` },
         { Metric: 'Discipline (75/25)', Value: disciplineMetrics.overallPct !== null ? `${disciplineMetrics.overallPct}%` : '-', Detail: `Monthly Feedback: ${disciplineMetrics.fbPct ?? '-'}% | Meeting Presence: ${disciplineMetrics.meetPct ?? '-'}%` },
-        { Metric: 'QC Result Avg', Value: qcMetrics.overallAvg ?? '-', Detail: `Period 1: qcMetrics.p1Avg??'-'({qcMetrics.p1Count}) | Period 2: qcMetrics.p2Avg??'-'({qcMetrics.p2Count})` },
+        { Metric: 'QC Result Avg', Value: qcMetrics.overallAvg ?? '-', Detail: `Period 1: ${qcMetrics.p1Avg ?? '-'} (${qcMetrics.p1Count}) | Period 2: ${qcMetrics.p2Avg ?? '-'} (${qcMetrics.p2Count})` },
       ];
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'KPI Summary');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(scheduleMetrics.weeklyBreakdown), 'Weekly Attendance');
@@ -1335,7 +1346,7 @@ export default function TutorAdmin() {
               iconBg="bg-indigo-600"
               value={scheduleMetrics.conductedCount}
               title="Lessons Conducted"
-              subtitle={`Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)`}
+              subtitle={`Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)`}
               sparkData={scheduleMetrics.weeklyBreakdown.map((w) => ({ name: w.week, value: w.conducted }))}
               sparkStroke="#4f46e5"
               progressPct={scheduleMetrics.completionPct}
@@ -1957,4 +1968,3 @@ export default function TutorAdmin() {
     </div>
   );
 }
-
