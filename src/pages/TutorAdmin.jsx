@@ -156,9 +156,6 @@ const shouldIgnoreZeroEmptyRecord = (record) => {
   return isZeroPct && isZeroRaw && isZeroAttended;
 };
 
-// Jumlah siswa seharusnya:
-// - Ambil angka utama dari students_raw atau students_count jika > 0
-// - Jika terbaca 0 (misal "0(0)" karena siswa di-expelled) namun ada siswa hadir (attended >= 1), anggap minimal attended (1)
 const parseExpectedStudentsCount = (r) => {
   const rawCount = parseLeadingInt(r.students_raw);
   if (rawCount > 0) return rawCount;
@@ -294,26 +291,34 @@ const resolveLessonTitle = (row, groupTitle = '', lessonNumber = null) => {
 const parseIsoDate = (rawVal) => {
   if (!rawVal) return null;
   if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
-    return rawVal.toISOString().slice(0, 10);
+    const yyyy = rawVal.getFullYear();
+    const mm = String(rawVal.getMonth() + 1).padStart(2, '0');
+    const dd = String(rawVal.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
   }
   const str = String(rawVal).replace(/\u00a0/g, ' ').trim();
+  // Format DD.MM.YYYY atau DD/MM/YYYY atau DD-MM-YYYY
   const dotOrSlashMatch = str.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
   if (dotOrSlashMatch) {
     const dd = dotOrSlashMatch[1].padStart(2, '0');
     const mm = dotOrSlashMatch[2].padStart(2, '0');
     const yyyy = dotOrSlashMatch[3];
-    return `yyyy-{mm}-${dd}`;
+    return `${yyyy}-${mm}-${dd}`;
   }
+  // Format YYYY-MM-DD atau YYYY/MM/DD
   const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
     const yyyy = ymdMatch[1];
     const mm = ymdMatch[2].padStart(2, '0');
     const dd = ymdMatch[3].padStart(2, '0');
-    return `yyyy-{mm}-${dd}`;
+    return `${yyyy}-${mm}-${dd}`;
   }
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
-    return parsed.toISOString().slice(0, 10);
+    const yyyy = parsed.getFullYear();
+    const mm = String(parsed.getMonth() + 1).padStart(2, '0');
+    const dd = String(parsed.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
   }
   return null;
 };
@@ -323,7 +328,7 @@ const parseLessonTime = (rawTime, rawDatetime) => {
   const match = source.match(/(\d{1,2}:\d{2})/);
   if (!match) return null;
   const [hh, mm] = match[1].split(':');
-  return `hh.padStart(2,'0'):{mm}`;
+  return `${hh.padStart(2, '0')}:${mm}`;
 };
 
 const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
@@ -333,13 +338,13 @@ const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
     const yyyy = rawDatetime.getFullYear();
     const hh = String(rawDatetime.getHours()).padStart(2, '0');
     const min = String(rawDatetime.getMinutes()).padStart(2, '0');
-    return `dd.{mm}.${yyyy} hh:{min}`;
+    return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
   }
   const dtStr = String(rawDatetime || '').trim();
   if (dtStr) return dtStr;
   if (isoDate && lessonTime) {
     const [yyyy, mm, dd] = isoDate.split('-');
-    return `dd.{mm}.${yyyy} ${lessonTime}`;
+    return `${dd}.${mm}.${yyyy} ${lessonTime}`;
   }
   if (isoDate) return isoDate;
   return null;
@@ -457,31 +462,37 @@ export default function TutorAdmin() {
   const [activeTab, setActiveTab] = useState('summary');
   const [chartModal, setChartModal] = useState(null);
 
-  const loadData = async () => {
+  const loadData = async (yearFilter = selectedYear, monthFilter = selectedMonth) => {
     setLoading(true);
     try {
-      let allSched = [];
-      let from = 0;
-      const step = 1000;
-      while (true) {
-        const { data, error, count } = await supabase
-          .from('BoScheduleRecord')
-          .select('*', { count: 'exact' })
-          .range(from, from + step - 1);
-        if (error) throw error;
-        if (count !== null) setTotalDbRows(count);
-        if (!data || data.length === 0) break;
-        allSched = allSched.concat(data.filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
-        if (data.length < step) break;
-        from += step;
+      let query = supabase
+        .from('BoScheduleRecord')
+        .select(
+          'id, lesson_date, lesson_time, lesson_month, lesson_year, lesson_number, lesson_title, group_id, group_title, attendance_pct, students_count, students_raw, students_attended, lesson_teacher, group_type, course, format, is_test_group, is_conducted',
+          { count: 'exact' }
+        );
+
+      if (yearFilter !== 'all') {
+        query = query.eq('lesson_year', Number(yearFilter));
       }
-      setSchedules(allSched);
+      if (monthFilter !== 'all') {
+        query = query.eq('lesson_month', Number(monthFilter));
+      }
+
+      const { data, error, count } = await query.limit(3000);
+      if (error) throw error;
+      if (count !== null) setTotalDbRows(count);
+      setSchedules((data || []).filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
 
       const [fbRes, meetRes, attRes, qcRes] = await Promise.all([
-        supabase.from('WeeklyFeedbackAssignment').select('*'),
-        supabase.from('TutorMeeting').select('*'),
-        supabase.from('TutorMeetingAttendance').select('*'),
-        supabase.from('QCRecord').select('*'),
+        supabase
+          .from('WeeklyFeedbackAssignment')
+          .select('id, tutor_name, status, is_done, is_sample, lesson_number, notes, week_start_date, course'),
+        supabase.from('TutorMeeting').select('id, meeting_date'),
+        supabase.from('TutorMeetingAttendance').select('id, meeting_id, tutor_name, status'),
+        supabase
+          .from('QCRecord')
+          .select('id, tutor_name, evaluation_score, period_year, period_month, period, qc_period, evaluation_date, created_at, is_sample, course'),
       ]);
 
       if (fbRes.error) console.error('WeeklyFeedbackAssignment error:', fbRes.error);
@@ -501,8 +512,8 @@ export default function TutorAdmin() {
   };
 
   useEffect(() => {
-    loadData();
-  }, []);
+    loadData(selectedYear, selectedMonth);
+  }, [selectedYear, selectedMonth]);
 
   const openChooseFilePage = () => {
     if (importing) return;
@@ -640,12 +651,23 @@ export default function TutorAdmin() {
           const lessonTime = parseLessonTime(rawTime, rawDatetime || rawDate);
           const lessonDatetime = formatLessonDatetime(rawDatetime, isoDate, lessonTime);
 
+          const rawYear = Number(pickCell(row, ['lesson_year', 'year', 'Year']));
+          const rawMonth = Number(pickCell(row, ['lesson_month', 'month', 'Month']));
+
+          const parsedYearFromDate =
+            dateParts[0] && !Number.isNaN(Number(dateParts[0])) ? Number(dateParts[0]) : null;
+          const parsedMonthFromDate =
+            dateParts[1] && !Number.isNaN(Number(dateParts[1])) ? Number(dateParts[1]) : null;
+
           const lessonYear =
-            Number(pickCell(row, ['lesson_year', 'year', 'Year'])) ||
-            (dateParts[0] ? Number(dateParts[0]) : Number(selectedYear) || 2026);
+            (!Number.isNaN(rawYear) && rawYear > 0 ? rawYear : null) ||
+            parsedYearFromDate ||
+            (selectedYear !== 'all' ? Number(selectedYear) : 2026);
+
           const lessonMonth =
-            Number(pickCell(row, ['lesson_month', 'month', 'Month'])) ||
-            (dateParts[1] ? Number(dateParts[1]) : Number(selectedMonth) || 11);
+            (!Number.isNaN(rawMonth) && rawMonth >= 1 && rawMonth <= 12 ? rawMonth : null) ||
+            parsedMonthFromDate ||
+            (selectedMonth !== 'all' ? Number(selectedMonth) : 12);
 
           const rawWeekLabel = String(
             pickCell(row, ['week_label', 'Week Label', 'Week', 'week'])
@@ -678,7 +700,7 @@ export default function TutorAdmin() {
           ]);
           const lessonNumber =
             lessonNumberRaw !== '' && !Number.isNaN(Number(lessonNumberRaw))
-              ? Number(lessonNumberRaw)
+              ? Math.round(Number(lessonNumberRaw))
               : null;
 
           const lessonTitle = resolveLessonTitle(row, groupTitle, lessonNumber);
@@ -748,17 +770,17 @@ export default function TutorAdmin() {
             lesson_datetime: lessonDatetime,
             lesson_date: isoDate,
             lesson_time: lessonTime,
-            lesson_month: lessonMonth,
-            lesson_year: lessonYear,
+            lesson_month: Math.round(lessonMonth),
+            lesson_year: Math.round(lessonYear),
             week_label: weekLabel,
             lesson_number: lessonNumber,
             lesson_title: lessonTitle,
             group_id: groupId || null,
             group_title: groupTitle || null,
             attendance_pct: Math.round(statusPct),
-            students_count: expectedStudents,
+            students_count: Math.round(expectedStudents),
             students_raw: studentsRaw || null,
-            students_attended: studentsAttended,
+            students_attended: Math.round(studentsAttended),
             lesson_teacher: lessonTeacher || null,
             group_type: groupTypeValue || null,
             course: courseValue || null,
@@ -771,27 +793,87 @@ export default function TutorAdmin() {
         })
         .filter((r) => r && !shouldIgnoreZeroEmptyRecord(r));
 
-      if (mappedRows.length === 0) {
+      // Deduplikasi berdasarkan unique_key agar tidak ditolak PostgreSQL saat upsert
+      const dedupedRows = Array.from(
+        new Map(mappedRows.map((item) => [item.unique_key, item])).values()
+      );
+
+      if (dedupedRows.length === 0) {
         toast.warning('No valid schedule rows matched the expected columns');
         return;
       }
 
-      const chunkSize = 500;
-      for (let i = 0; i < mappedRows.length; i += chunkSize) {
-        const chunk = mappedRows.slice(i, i + chunkSize);
-        const { error } = await supabase
+      const chunkSize = 200;
+      let savedCount = 0;
+
+      for (let i = 0; i < dedupedRows.length; i += chunkSize) {
+        const chunk = dedupedRows.slice(i, i + chunkSize);
+
+        const { error: upsertErr } = await supabase
           .from('BoScheduleRecord')
           .upsert(chunk, { onConflict: 'unique_key' });
-        if (error) throw error;
+
+        if (upsertErr) {
+          console.warn('Upsert failed, falling back to manual check + insert:', upsertErr.message);
+
+          const keys = chunk.map((c) => c.unique_key).filter(Boolean);
+          const { data: existingRows, error: fetchErr } = await supabase
+            .from('BoScheduleRecord')
+            .select('id, unique_key')
+            .in('unique_key', keys);
+
+          if (fetchErr) {
+            throw new Error(
+              `Supabase blocked access (${fetchErr.code || 'ERR'}): ${fetchErr.message}`
+            );
+          }
+
+          const existingMap = new Map(
+            (existingRows || []).map((row) => [row.unique_key, row.id])
+          );
+
+          const toInsert = chunk.filter((c) => !existingMap.has(c.unique_key));
+          const toUpdate = chunk.filter((c) => existingMap.has(c.unique_key));
+
+          if (toInsert.length > 0) {
+            const { error: insErr } = await supabase
+              .from('BoScheduleRecord')
+              .insert(toInsert);
+            if (insErr) {
+              throw new Error(
+                `Insert failed (${insErr.code || 'ERR'}): ${insErr.message}${
+                  insErr.details ? ` — ${insErr.details}` : ''
+                }`
+              );
+            }
+          }
+
+          for (const item of toUpdate) {
+            const targetId = existingMap.get(item.unique_key);
+            const { error: updErr } = await supabase
+              .from('BoScheduleRecord')
+              .update(item)
+              .eq('id', targetId);
+            if (updErr) {
+              throw new Error(`Update failed (${updErr.code || 'ERR'}): ${updErr.message}`);
+            }
+          }
+        }
+
+        savedCount += chunk.length;
       }
 
-      toast.success(`Imported ${mappedRows.length} BO schedule rows successfully`);
+      toast.success(`Successfully saved ${savedCount} BO schedule rows to Supabase`);
       setImportModalOpen(false);
       setSelectedImportFile(null);
       setParsedPreviewCount(0);
-      await loadData();
+      await loadData(selectedYear, selectedMonth);
     } catch (err) {
-      toast.error('Failed to import CSV / Excel BO', { description: err.message });
+      console.error('Import BO Schedule Error:', err);
+      toast.error('Failed to save to Supabase', {
+        description: err?.message || 'Unknown database error',
+        duration: 8000,
+      });
     } finally {
       setImporting(false);
     }
@@ -908,7 +990,8 @@ export default function TutorAdmin() {
 
     filteredSchedules.forEach((r) => {
       const cName = getCourseLabel(r);
-      const classKey = r.group_id || r.group_title || r.group_code || `cName-{r.lesson_teacher}-${r.id}`;
+      const classKey =
+        r.group_id || r.group_title || r.group_code || `${cName}-${r.lesson_teacher}-${r.id}`;
       const kids = parseExpectedStudentsCount(r);
       const conductedFlag = isLessonConducted(r);
 
@@ -1167,10 +1250,26 @@ export default function TutorAdmin() {
       const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
       const summaryRows = [
-        { Metric: 'Lessons Conducted', Value: scheduleMetrics.conductedCount, Detail: `Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)` },
-        { Metric: 'Student Attendance', Value: `scheduleMetrics.attendancePct%`,Detail:`{scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended` },
-        { Metric: 'Discipline (75/25)', Value: disciplineMetrics.overallPct !== null ? `${disciplineMetrics.overallPct}%` : '-', Detail: `Monthly Feedback: ${disciplineMetrics.fbPct ?? '-'}% | Meeting Presence: ${disciplineMetrics.meetPct ?? '-'}%` },
-        { Metric: 'QC Result Avg', Value: qcMetrics.overallAvg ?? '-', Detail: `Period 1: qcMetrics.p1Avg??'-'({qcMetrics.p1Count}) | Period 2: qcMetrics.p2Avg??'-'({qcMetrics.p2Count})` },
+        {
+          Metric: 'Lessons Conducted',
+          Value: scheduleMetrics.conductedCount,
+          Detail: `Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)`,
+        },
+        {
+          Metric: 'Student Attendance',
+          Value: `${scheduleMetrics.attendancePct}%`,
+          Detail: `${scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended`,
+        },
+        {
+          Metric: 'Discipline (75/25)',
+          Value: disciplineMetrics.overallPct !== null ? `${disciplineMetrics.overallPct}%` : '-',
+          Detail: `Monthly Feedback: ${disciplineMetrics.fbPct ?? '-'}% | Meeting Presence: ${disciplineMetrics.meetPct ?? '-'}%`,
+        },
+        {
+          Metric: 'QC Result Avg',
+          Value: qcMetrics.overallAvg ?? '-',
+          Detail: `Period 1: ${qcMetrics.p1Avg ?? '-'} (${qcMetrics.p1Count}) | Period 2: ${qcMetrics.p2Avg ?? '-'} (${qcMetrics.p2Count})`,
+        },
       ];
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'KPI Summary');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(scheduleMetrics.weeklyBreakdown), 'Weekly Attendance');
@@ -1307,8 +1406,8 @@ export default function TutorAdmin() {
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground pt-1">
           <div>
             Showing <strong className="text-foreground">{scheduleMetrics.totalSchedules}</strong> schedules (
-            <strong className="text-foreground">{scheduleMetrics.conductedCount}</strong> valid conducted lessons) · Total database:{' '}
-            <strong className="text-foreground">{totalDbRows}</strong> rows
+            <strong className="text-foreground">{scheduleMetrics.conductedCount}</strong> valid conducted lessons) · Loaded rows:{' '}
+            <strong className="text-foreground">{totalDbRows}</strong>
           </div>
 
           <label className="inline-flex items-center gap-2 cursor-pointer select-none">
@@ -1335,7 +1434,7 @@ export default function TutorAdmin() {
               iconBg="bg-indigo-600"
               value={scheduleMetrics.conductedCount}
               title="Lessons Conducted"
-              subtitle={`Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)`}
+              subtitle={`Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)`}
               sparkData={scheduleMetrics.weeklyBreakdown.map((w) => ({ name: w.week, value: w.conducted }))}
               sparkStroke="#4f46e5"
               progressPct={scheduleMetrics.completionPct}
@@ -1957,4 +2056,3 @@ export default function TutorAdmin() {
     </div>
   );
 }
-
