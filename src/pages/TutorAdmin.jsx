@@ -64,8 +64,6 @@ const MONTHS = [
 
 const FEEDBACK_WEIGHT = 0.75;
 const MEETING_WEIGHT = 0.25;
-
-// Set ke true jika ingin QC Result Avg selalu membaca hasil QC bulan sebelumnya
 const USE_PREV_MONTH_FOR_QC = false;
 
 const normalizeName = (name) =>
@@ -132,7 +130,6 @@ const parsePercentNumber = (val) => {
   return Number.isNaN(num) ? 0 : num;
 };
 
-// Jangan load/import jika persentase 0%, students_raw "0(0)", dan students_attended 0
 const shouldIgnoreZeroEmptyRecord = (record) => {
   if (!record) return false;
 
@@ -246,6 +243,20 @@ const pickCell = (row, keys) => {
       return row[k];
     }
   }
+  // Fallback case-insensitive + trim key matching
+  const rowKeys = Object.keys(row || {});
+  for (const target of keys) {
+    const cleanTarget = target.trim().toLowerCase();
+    const matchedKey = rowKeys.find((rk) => rk.trim().toLowerCase() === cleanTarget);
+    if (
+      matchedKey &&
+      row[matchedKey] !== undefined &&
+      row[matchedKey] !== null &&
+      String(row[matchedKey]).trim() !== ''
+    ) {
+      return row[matchedKey];
+    }
+  }
   return '';
 };
 
@@ -253,16 +264,12 @@ const resolveLessonTitle = (row, groupTitle = '', lessonNumber = null) => {
   const rawTitle = String(
     pickCell(row, [
       'Next lesson',
-      'next lesson',
-      ' next lesson',
       'lesson_title',
       'Lesson Title',
       'Lesson Topic',
       'lesson_topic',
       'Topic',
-      'topic',
       'Title',
-      'title',
       'Lesson Name',
       'lesson_name',
     ])
@@ -288,15 +295,60 @@ const resolveLessonTitle = (row, groupTitle = '', lessonNumber = null) => {
   return 'Untitled Lesson';
 };
 
+// Konversi Excel serial date (contoh: 45997) ke Date JS yang akurat
+const excelSerialToDate = (serial) => {
+  const utcDays = Math.floor(serial - 25569);
+  const utcValue = utcDays * 86400;
+  const dateInfo = new Date(utcValue * 1000);
+  const fractionalDay = serial - Math.floor(serial) + 0.0000001;
+  let totalSeconds = Math.floor(86400 * fractionalDay);
+  const seconds = totalSeconds % 60;
+  totalSeconds -= seconds;
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor(totalSeconds / 60) % 60;
+  return new Date(
+    dateInfo.getUTCFullYear(),
+    dateInfo.getUTCMonth(),
+    dateInfo.getUTCDate(),
+    hours,
+    minutes,
+    seconds
+  );
+};
+
 const parseIsoDate = (rawVal) => {
-  if (!rawVal) return null;
+  if (rawVal === null || rawVal === undefined || rawVal === '') return null;
+
+  if (typeof rawVal === 'number' && rawVal > 20000 && rawVal < 100000) {
+    const d = excelSerialToDate(rawVal);
+    if (!Number.isNaN(d.getTime())) {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    }
+  }
+
   if (rawVal instanceof Date && !Number.isNaN(rawVal.getTime())) {
     const yyyy = rawVal.getFullYear();
     const mm = String(rawVal.getMonth() + 1).padStart(2, '0');
     const dd = String(rawVal.getDate()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
   }
+
   const str = String(rawVal).replace(/\u00a0/g, ' ').trim();
+
+  // Cek jika string adalah angka Excel serial
+  if (/^\d{5}(\.\d+)?$/.test(str)) {
+    const d = excelSerialToDate(Number(str));
+    if (!Number.isNaN(d.getTime())) {
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const dd = String(d.getDate()).padStart(2, '0');
+      return `${yyyy}-${mm}-${dd}`;
+    }
+  }
+
   // Format DD.MM.YYYY atau DD/MM/YYYY atau DD-MM-YYYY
   const dotOrSlashMatch = str.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
   if (dotOrSlashMatch) {
@@ -305,6 +357,7 @@ const parseIsoDate = (rawVal) => {
     const yyyy = dotOrSlashMatch[3];
     return `${yyyy}-${mm}-${dd}`;
   }
+
   // Format YYYY-MM-DD atau YYYY/MM/DD
   const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
@@ -313,17 +366,25 @@ const parseIsoDate = (rawVal) => {
     const dd = ymdMatch[3].padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
   }
+
   const parsed = new Date(str);
-  if (!Number.isNaN(parsed.getTime())) {
+  if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000) {
     const yyyy = parsed.getFullYear();
     const mm = String(parsed.getMonth() + 1).padStart(2, '0');
     const dd = String(parsed.getDate()).padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
   }
+
   return null;
 };
 
 const parseLessonTime = (rawTime, rawDatetime) => {
+  if (typeof rawDatetime === 'number' && rawDatetime > 20000) {
+    const d = excelSerialToDate(rawDatetime);
+    if (!Number.isNaN(d.getTime())) {
+      return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    }
+  }
   const source = `${String(rawTime || '').trim()} ${String(rawDatetime || '').trim()}`;
   const match = source.match(/(\d{1,2}:\d{2})/);
   if (!match) return null;
@@ -332,6 +393,17 @@ const parseLessonTime = (rawTime, rawDatetime) => {
 };
 
 const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
+  if (typeof rawDatetime === 'number' && rawDatetime > 20000) {
+    const d = excelSerialToDate(rawDatetime);
+    if (!Number.isNaN(d.getTime())) {
+      const dd = String(d.getDate()).padStart(2, '0');
+      const mm = String(d.getMonth() + 1).padStart(2, '0');
+      const yyyy = d.getFullYear();
+      const hh = String(d.getHours()).padStart(2, '0');
+      const min = String(d.getMinutes()).padStart(2, '0');
+      return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
+    }
+  }
   if (rawDatetime instanceof Date && !Number.isNaN(rawDatetime.getTime())) {
     const dd = String(rawDatetime.getDate()).padStart(2, '0');
     const mm = String(rawDatetime.getMonth() + 1).padStart(2, '0');
@@ -540,7 +612,6 @@ export default function TutorAdmin() {
             const att =
               Number(
                 pickCell(row, [
-                  ' Students that attended',
                   'Students that attended',
                   'students_attended',
                   'attended',
@@ -605,7 +676,6 @@ export default function TutorAdmin() {
           const studentsAttended =
             Number(
               pickCell(row, [
-                ' Students that attended',
                 'Students that attended',
                 'students_attended',
                 'attended',
@@ -655,12 +725,14 @@ export default function TutorAdmin() {
           const rawMonth = Number(pickCell(row, ['lesson_month', 'month', 'Month']));
 
           const parsedYearFromDate =
-            dateParts[0] && !Number.isNaN(Number(dateParts[0])) ? Number(dateParts[0]) : null;
+            dateParts[0] && Number(dateParts[0]) >= 2000 ? Number(dateParts[0]) : null;
           const parsedMonthFromDate =
-            dateParts[1] && !Number.isNaN(Number(dateParts[1])) ? Number(dateParts[1]) : null;
+            dateParts[1] && Number(dateParts[1]) >= 1 && Number(dateParts[1]) <= 12
+              ? Number(dateParts[1])
+              : null;
 
           const lessonYear =
-            (!Number.isNaN(rawYear) && rawYear > 0 ? rawYear : null) ||
+            (!Number.isNaN(rawYear) && rawYear >= 2000 ? rawYear : null) ||
             parsedYearFromDate ||
             (selectedYear !== 'all' ? Number(selectedYear) : 2026);
 
@@ -687,11 +759,10 @@ export default function TutorAdmin() {
             ])
           ).trim();
           const groupId = String(
-            pickCell(row, ['Group ID', 'group_id', 'Group ID', 'id', 'ID'])
+            pickCell(row, ['Group ID', 'group_id', 'id', 'ID'])
           ).trim();
 
           const lessonNumberRaw = pickCell(row, [
-            ' Next lesson',
             'Next lesson',
             'lesson_number',
             'lesson',
@@ -758,7 +829,9 @@ export default function TutorAdmin() {
             pickCell(row, ['unique_key', 'Unique Key', 'uniqueKey'])
           ).trim();
 
-          const keyPrefix = groupId || groupTitle || lessonTeacher || `row${idx + 1}`;
+          const keyPrefix = (groupId || groupTitle || lessonTeacher || `row${idx + 1}`)
+            .replace(/\s+/g, '_')
+            .slice(0, 60);
           const uniqueKey =
             explicitUniqueKey ||
             `${keyPrefix}_${isoDate || 'nodate'}_${lessonTime || 'notime'}_${lessonNumber ?? 0}`;
@@ -793,7 +866,6 @@ export default function TutorAdmin() {
         })
         .filter((r) => r && !shouldIgnoreZeroEmptyRecord(r));
 
-      // Deduplikasi berdasarkan unique_key agar tidak ditolak PostgreSQL saat upsert
       const dedupedRows = Array.from(
         new Map(mappedRows.map((item) => [item.unique_key, item])).values()
       );
@@ -803,20 +875,36 @@ export default function TutorAdmin() {
         return;
       }
 
-      const chunkSize = 200;
-      let savedCount = 0;
+      const chunkSize = 100;
+      let actualSavedCount = 0;
 
       for (let i = 0; i < dedupedRows.length; i += chunkSize) {
         const chunk = dedupedRows.slice(i, i + chunkSize);
 
-        const { error: upsertErr } = await supabase
+        const { data: upsertedData, error: upsertErr } = await supabase
           .from('BoScheduleRecord')
-          .upsert(chunk, { onConflict: 'unique_key' });
+          .upsert(chunk, { onConflict: 'unique_key' })
+          .select('id');
 
-        if (upsertErr) {
-          console.warn('Upsert failed, falling back to manual check + insert:', upsertErr.message);
+        if (!upsertErr) {
+          const confirmed = Array.isArray(upsertedData) ? upsertedData.length : 0;
+          if (confirmed === 0 && chunk.length > 0) {
+            throw new Error(
+              'Supabase returned 0 saved rows (check Row-Level Security / RLS policies on BoScheduleRecord).'
+            );
+          }
+          actualSavedCount += confirmed;
+          continue;
+        }
 
-          const keys = chunk.map((c) => c.unique_key).filter(Boolean);
+        // Jika upsert gagal karena constraint/RLS, coba fallback dengan sub-batch kecil (25) agar URL tidak terlalu panjang
+        console.warn('Upsert failed, trying safe sub-batch fallback:', upsertErr.message);
+
+        const subSize = 25;
+        for (let j = 0; j < chunk.length; j += subSize) {
+          const subChunk = chunk.slice(j, j + subSize);
+          const keys = subChunk.map((c) => c.unique_key).filter(Boolean);
+
           const { data: existingRows, error: fetchErr } = await supabase
             .from('BoScheduleRecord')
             .select('id, unique_key')
@@ -824,7 +912,7 @@ export default function TutorAdmin() {
 
           if (fetchErr) {
             throw new Error(
-              `Supabase blocked access (${fetchErr.code || 'ERR'}): ${fetchErr.message}`
+              `Supabase query failed (${fetchErr.code || 'ERR'}): ${fetchErr.message} | Original: ${upsertErr.message}`
             );
           }
 
@@ -832,13 +920,14 @@ export default function TutorAdmin() {
             (existingRows || []).map((row) => [row.unique_key, row.id])
           );
 
-          const toInsert = chunk.filter((c) => !existingMap.has(c.unique_key));
-          const toUpdate = chunk.filter((c) => existingMap.has(c.unique_key));
+          const toInsert = subChunk.filter((c) => !existingMap.has(c.unique_key));
+          const toUpdate = subChunk.filter((c) => existingMap.has(c.unique_key));
 
           if (toInsert.length > 0) {
-            const { error: insErr } = await supabase
+            const { data: insData, error: insErr } = await supabase
               .from('BoScheduleRecord')
-              .insert(toInsert);
+              .insert(toInsert)
+              .select('id');
             if (insErr) {
               throw new Error(
                 `Insert failed (${insErr.code || 'ERR'}): ${insErr.message}${
@@ -846,33 +935,51 @@ export default function TutorAdmin() {
                 }`
               );
             }
+            const insertedCount = Array.isArray(insData) ? insData.length : 0;
+            if (insertedCount === 0) {
+              throw new Error(
+                'Insert returned 0 rows — please disable RLS or add INSERT/UPDATE policy on BoScheduleRecord.'
+              );
+            }
+            actualSavedCount += insertedCount;
           }
 
           for (const item of toUpdate) {
             const targetId = existingMap.get(item.unique_key);
-            const { error: updErr } = await supabase
+            const { data: updData, error: updErr } = await supabase
               .from('BoScheduleRecord')
               .update(item)
-              .eq('id', targetId);
+              .eq('id', targetId)
+              .select('id');
             if (updErr) {
               throw new Error(`Update failed (${updErr.code || 'ERR'}): ${updErr.message}`);
             }
+            actualSavedCount += Array.isArray(updData) ? updData.length : 0;
           }
         }
-
-        savedCount += chunk.length;
       }
 
-      toast.success(`Successfully saved ${savedCount} BO schedule rows to Supabase`);
+      // Auto-arahkan filter bulan & tahun ke data yang baru di-import supaya langsung terlihat
+      const firstImported = dedupedRows[0];
+      const nextYear = firstImported?.lesson_year ? String(firstImported.lesson_year) : selectedYear;
+      const nextMonth = firstImported?.lesson_month ? String(firstImported.lesson_month) : selectedMonth;
+
+      toast.success(
+        `Verified: ${actualSavedCount} BO schedule rows saved to Supabase (${nextMonth}/${nextYear})`
+      );
+
       setImportModalOpen(false);
       setSelectedImportFile(null);
       setParsedPreviewCount(0);
-      await loadData(selectedYear, selectedMonth);
+
+      setSelectedYear(nextYear);
+      setSelectedMonth(nextMonth);
+      await loadData(nextYear, nextMonth);
     } catch (err) {
       console.error('Import BO Schedule Error:', err);
       toast.error('Failed to save to Supabase', {
         description: err?.message || 'Unknown database error',
-        duration: 8000,
+        duration: 10000,
       });
     } finally {
       setImporting(false);
@@ -1786,7 +1893,7 @@ export default function TutorAdmin() {
         </>
       )}
 
-      {/* Halaman / Dialog Choose File Sebelum Import */}
+      {/* Dialog Choose File Sebelum Import */}
       <Dialog
         open={importModalOpen}
         onOpenChange={(open) => {
