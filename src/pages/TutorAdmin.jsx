@@ -81,6 +81,15 @@ const FEEDBACK_WEIGHT = 0.75;
 const MEETING_WEIGHT = 0.25;
 const USE_PREV_MONTH_FOR_QC = false;
 
+// Otomatis menentukan W1 (1-7), W2 (8-14), W3 (15-21), W4 (22-End) dari tanggal hari ini
+const getAutoWeekFromDate = (dateObj = new Date()) => {
+  const day = dateObj.getDate();
+  if (day <= 7) return 'W1';
+  if (day <= 14) return 'W2';
+  if (day <= 21) return 'W3';
+  return 'W4';
+};
+
 const normalizeName = (name) =>
   (name || '')
     .toLowerCase()
@@ -106,8 +115,42 @@ const normalizeAttendanceStatus = (status) => {
   return 'Absent';
 };
 
+const parseMonthNumber = (rawMonth) => {
+  if (rawMonth === null || rawMonth === undefined || rawMonth === '') return null;
+  const num = Number(rawMonth);
+  if (!Number.isNaN(num) && num >= 1 && num <= 12) return num;
+  const str = String(rawMonth).trim().toLowerCase();
+  if (MONTH_NAME_MAP[str]) return MONTH_NAME_MAP[str];
+  for (const [key, val] of Object.entries(MONTH_NAME_MAP)) {
+    if (str.includes(key)) return val;
+  }
+  return null;
+};
+
+const extractYearMonthDay = (rawDate) => {
+  if (!rawDate) return null;
+  const str = String(rawDate).trim();
+  const isoMatch = str.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (isoMatch) {
+    return {
+      year: Number(isoMatch[1]),
+      month: Number(isoMatch[2]),
+      day: Number(isoMatch[3]),
+    };
+  }
+  const parsed = new Date(str);
+  if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000) {
+    return {
+      year: parsed.getFullYear(),
+      month: parsed.getMonth() + 1,
+      day: parsed.getDate(),
+    };
+  }
+  return null;
+};
+
 const isLessonFourMultiple = (assignment) => {
-  if (assignment.lesson_number !== null && assignment.lesson_number !== undefined) {
+  if (assignment.lesson_number !== null && assignment.lesson_number !== undefined && assignment.lesson_number !== '') {
     const num = Number(assignment.lesson_number);
     return !Number.isNaN(num) && num > 0 && num % 4 === 0;
   }
@@ -191,7 +234,8 @@ const isLessonConducted = (r) => {
 
 const getWeekBucket = (dateStr) => {
   if (!dateStr) return 'W1';
-  const day = Number(String(dateStr).split('-')[2] || 1);
+  const ymd = extractYearMonthDay(dateStr);
+  const day = ymd ? ymd.day : Number(String(dateStr).split('-')[2] || 1);
   if (day <= 7) return 'W1';
   if (day <= 14) return 'W2';
   if (day <= 21) return 'W3';
@@ -337,12 +381,10 @@ const parseIsoDate = (rawVal, preferredMonth = null, forceMonth = false) => {
     let finalMonth = Number(mm);
     let finalDay = Number(dd);
 
-    // Jika mode lock bulan aktif (misal December = 12) dan Excel menukar DD/MM <-> MM/DD
-    // Contoh: 01/12/2026 terbaca mm=1, dd=12 -> ditukar menjadi mm=12, dd=1 (2026-12-01, Week 1)
     if (forceMonth && preferredMonth) {
       const targetM = Number(preferredMonth);
       if (finalMonth === targetM && finalDay >= 1 && finalDay <= 31) {
-        // Sudah benar (misal 12/01 -> bulan 12, tgl 1)
+        // sudah sesuai
       } else if (finalDay === targetM && finalMonth >= 1 && finalMonth <= 31) {
         finalDay = finalMonth;
         finalMonth = targetM;
@@ -374,7 +416,6 @@ const parseIsoDate = (rawVal, preferredMonth = null, forceMonth = false) => {
     }
   }
 
-  // Format dengan nama bulan: "01 Dec 2026" atau "Dec 01, 2026"
   const textMonthMatch1 = str.match(/(\d{1,2})\s+([A-Za-z]{3,9})[,\s]+(\d{4})/);
   if (textMonthMatch1) {
     const dd = Number(textMonthMatch1[1]);
@@ -395,13 +436,11 @@ const parseIsoDate = (rawVal, preferredMonth = null, forceMonth = false) => {
     }
   }
 
-  // Format YYYY-MM-DD atau YYYY/MM/DD
   const ymdMatch = str.match(/(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
     return normalizeYearMonthDay(Number(ymdMatch[1]), Number(ymdMatch[2]), Number(ymdMatch[3]));
   }
 
-  // Format DD.MM.YYYY / DD/MM/YYYY / DD-MM-YYYY
   const dmyOrMdyMatch = str.match(/(\d{1,2})([./-])(\d{1,2})\2(\d{4})/);
   if (dmyOrMdyMatch) {
     const part1 = Number(dmyOrMdyMatch[1]);
@@ -419,14 +458,12 @@ const parseIsoDate = (rawVal, preferredMonth = null, forceMonth = false) => {
       mm = part1;
       dd = part2;
     } else if (preferredMonth && part2 === Number(preferredMonth)) {
-      // Prioritaskan DD.MM.YYYY / DD/MM/YYYY (format standar BO LMS) jika angka ke-2 = bulan target
       dd = part1;
       mm = part2;
     } else if (preferredMonth && part1 === Number(preferredMonth)) {
       mm = part1;
       dd = part2;
     } else if (sep === '.' || sep === '/' || sep === '-') {
-      // Default BO LMS menggunakan DD/MM/YYYY
       dd = part1;
       mm = part2;
     }
@@ -572,6 +609,7 @@ function HeroBentoCard({
 
 export default function TutorAdmin() {
   const fileInputRef = useRef(null);
+  const now = useMemo(() => new Date(), []);
 
   const [loading, setLoading] = useState(true);
   const [importing, setImporting] = useState(false);
@@ -581,9 +619,8 @@ export default function TutorAdmin() {
   const [sampleDatePreview, setSampleDatePreview] = useState('');
   const [isDraggingFile, setIsDraggingFile] = useState(false);
 
-  // Target Month & Year eksplisit untuk import (default December 2026)
-  const [importTargetMonth, setImportTargetMonth] = useState('12');
-  const [importTargetYear, setImportTargetYear] = useState('2026');
+  const [importTargetMonth, setImportTargetMonth] = useState(String(now.getMonth() + 1));
+  const [importTargetYear, setImportTargetYear] = useState(String(now.getFullYear()));
   const [forceTargetMonthYear, setForceTargetMonthYear] = useState(true);
 
   const [schedules, setSchedules] = useState([]);
@@ -593,9 +630,10 @@ export default function TutorAdmin() {
   const [meetingAttendances, setMeetingAttendances] = useState([]);
   const [qcRecords, setQcRecords] = useState([]);
 
-  const [selectedMonth, setSelectedMonth] = useState('12');
-  const [selectedYear, setSelectedYear] = useState('2026');
-  const [selectedWeek, setSelectedWeek] = useState('all');
+  // Default otomatis mengikuti bulan, tahun, dan week berjalan hari ini (1-7 = W1, 8-14 = W2, dst.)
+  const [selectedMonth, setSelectedMonth] = useState(String(now.getMonth() + 1));
+  const [selectedYear, setSelectedYear] = useState(String(now.getFullYear()));
+  const [selectedWeek, setSelectedWeek] = useState(() => getAutoWeekFromDate(now));
   const [selectedCourse, setSelectedCourse] = useState('all');
   const [selectedTutor, setSelectedTutor] = useState('all');
   const [search, setSearch] = useState('');
@@ -603,6 +641,29 @@ export default function TutorAdmin() {
 
   const [activeTab, setActiveTab] = useState('summary');
   const [chartModal, setChartModal] = useState(null);
+
+  // Otomatis menyesuaikan week saat user memilih bulan/tahun berjalan vs bulan lain
+  const handleMonthChange = (val) => {
+    setSelectedMonth(val);
+    const curMonth = String(new Date().getMonth() + 1);
+    const curYear = String(new Date().getFullYear());
+    if (val === curMonth && (selectedYear === curYear || selectedYear === 'all')) {
+      setSelectedWeek(getAutoWeekFromDate(new Date()));
+    } else {
+      setSelectedWeek('all');
+    }
+  };
+
+  const handleYearChange = (val) => {
+    setSelectedYear(val);
+    const curMonth = String(new Date().getMonth() + 1);
+    const curYear = String(new Date().getFullYear());
+    if (val === curYear && selectedMonth === curMonth) {
+      setSelectedWeek(getAutoWeekFromDate(new Date()));
+    } else if (val !== curYear) {
+      setSelectedWeek('all');
+    }
+  };
 
   const loadData = async (yearFilter = selectedYear, monthFilter = selectedMonth) => {
     setLoading(true);
@@ -627,14 +688,10 @@ export default function TutorAdmin() {
       setSchedules((data || []).filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
 
       const [fbRes, meetRes, attRes, qcRes] = await Promise.all([
-        supabase
-          .from('WeeklyFeedbackAssignment')
-          .select('id, tutor_name, status, is_done, is_sample, lesson_number, notes, week_start_date, course'),
-        supabase.from('TutorMeeting').select('id, meeting_date'),
-        supabase.from('TutorMeetingAttendance').select('id, meeting_id, tutor_name, status'),
-        supabase
-          .from('QCRecord')
-          .select('id, tutor_name, evaluation_score, period_year, period_month, period, qc_period, evaluation_date, created_at, is_sample, course'),
+        supabase.from('WeeklyFeedbackAssignment').select('*'),
+        supabase.from('TutorMeeting').select('*'),
+        supabase.from('TutorMeetingAttendance').select('*'),
+        supabase.from('QCRecord').select('*'),
       ]);
 
       if (fbRes.error) console.error('WeeklyFeedbackAssignment error:', fbRes.error);
@@ -1169,6 +1226,17 @@ export default function TutorAdmin() {
         ? Number(((totalAttended / totalExpected) * 100).toFixed(1))
         : 0;
 
+    // Weekly breakdown selalu menghitung seluruh bulan (tanpa terpotong filter selectedWeek)
+    const monthConductedList = schedules.filter((r) => {
+      if (shouldIgnoreZeroEmptyRecord(r)) return false;
+      if (!showTestGroups && r.is_test_group) return false;
+      if (selectedYear !== 'all' && String(r.lesson_year) !== selectedYear) return false;
+      if (selectedMonth !== 'all' && String(r.lesson_month) !== selectedMonth) return false;
+      if (selectedCourse !== 'all' && getCourseLabel(r) !== selectedCourse) return false;
+      if (selectedTutor !== 'all' && !isSameTutor(r.lesson_teacher, selectedTutor)) return false;
+      return isLessonConducted(r);
+    });
+
     const weeks = ['W1', 'W2', 'W3', 'W4'];
     const weekLabels = {
       W1: 'Week 1 (1–7)',
@@ -1178,7 +1246,7 @@ export default function TutorAdmin() {
     };
 
     const weeklyBreakdown = weeks.map((wk) => {
-      const items = conductedList.filter((r) => getWeekBucket(r.lesson_date) === wk);
+      const items = monthConductedList.filter((r) => getWeekBucket(r.lesson_date) === wk);
       let group = 0;
       let indiv = 0;
       let intensive = 0;
@@ -1280,27 +1348,40 @@ export default function TutorAdmin() {
       fourthLessonCount,
       courseDistribution,
     };
-  }, [filteredSchedules]);
+  }, [
+    filteredSchedules,
+    schedules,
+    showTestGroups,
+    selectedYear,
+    selectedMonth,
+    selectedCourse,
+    selectedTutor,
+  ]);
 
   const disciplineMetrics = useMemo(() => {
-    const filteredFb = feedbackAssignments.filter((a) => {
+    const baseFb = feedbackAssignments.filter((a) => {
       if (a.is_sample) return false;
       if (String(a.status || '').toLowerCase() === 'rescheduled') return false;
-      if (!isLessonFourMultiple(a)) return false;
       const aCourse = getCourseLabel(a);
       if (selectedCourse !== 'all' && aCourse !== 'Uncategorized' && aCourse !== selectedCourse) {
         return false;
       }
       if (selectedTutor !== 'all' && !isSameTutor(a.tutor_name, selectedTutor)) return false;
 
-      if (a.week_start_date) {
-        const [ay, am] = a.week_start_date.split('-');
-        if (selectedYear !== 'all' && ay !== selectedYear) return false;
-        if (selectedMonth !== 'all' && String(Number(am)) !== selectedMonth) return false;
-        if (selectedWeek !== 'all' && getWeekBucket(a.week_start_date) !== selectedWeek) return false;
-      }
+      const rawDate = a.week_start_date || a.due_date || a.lesson_date || a.created_at;
+      const ymd = extractYearMonthDay(rawDate);
+      const itemYear = a.period_year ? Number(a.period_year) : ymd?.year;
+      const itemMonth = parseMonthNumber(a.period_month) || ymd?.month;
+
+      if (selectedYear !== 'all' && itemYear && String(itemYear) !== selectedYear) return false;
+      if (selectedMonth !== 'all' && itemMonth && String(itemMonth) !== selectedMonth) return false;
+      if (selectedWeek !== 'all' && rawDate && getWeekBucket(rawDate) !== selectedWeek) return false;
+
       return true;
     });
+
+    const fourthLessonFb = baseFb.filter(isLessonFourMultiple);
+    const filteredFb = fourthLessonFb.length > 0 ? fourthLessonFb : baseFb;
 
     const fbTotal = filteredFb.length;
     const fbScoreSum = filteredFb.reduce((sum, a) => sum + getFeedbackScore(a), 0);
@@ -1309,12 +1390,13 @@ export default function TutorAdmin() {
 
     const validMeetingMap = new Map();
     meetings.forEach((m) => {
-      if (!m.meeting_date) return;
-      const [y, mStr] = m.meeting_date.split('-');
-      if (selectedYear !== 'all' && y !== selectedYear) return;
-      if (selectedMonth !== 'all' && String(Number(mStr)) !== selectedMonth) return;
-      if (selectedWeek !== 'all' && getWeekBucket(m.meeting_date) !== selectedWeek) return;
-      validMeetingMap.set(m.id, m);
+      const rawDate = m.meeting_date || m.date || m.created_at;
+      const ymd = extractYearMonthDay(rawDate);
+      if (!ymd) return;
+      if (selectedYear !== 'all' && String(ymd.year) !== selectedYear) return;
+      if (selectedMonth !== 'all' && String(ymd.month) !== selectedMonth) return;
+      if (selectedWeek !== 'all' && getWeekBucket(rawDate) !== selectedWeek) return;
+      validMeetingMap.set(m.id, { ...m, _resolvedDate: rawDate });
     });
 
     const filteredMeetAtt = meetingAttendances.filter((att) => {
@@ -1349,7 +1431,10 @@ export default function TutorAdmin() {
 
     const weeks = ['W1', 'W2', 'W3', 'W4'];
     const weeklyTrend = weeks.map((wk) => {
-      const wFb = filteredFb.filter((a) => getWeekBucket(a.week_start_date) === wk);
+      const wFb = filteredFb.filter((a) => {
+        const d = a.week_start_date || a.due_date || a.lesson_date || a.created_at;
+        return getWeekBucket(d) === wk;
+      });
       const wFbPct =
         wFb.length > 0
           ? wFb.reduce((s, a) => s + getFeedbackScore(a), 0) / wFb.length
@@ -1357,7 +1442,7 @@ export default function TutorAdmin() {
 
       const wMeet = filteredMeetAtt.filter((att) => {
         const mObj = validMeetingMap.get(att.meeting_id);
-        return mObj && getWeekBucket(mObj.meeting_date) === wk;
+        return mObj && getWeekBucket(mObj._resolvedDate) === wk;
       });
       let wMeetPct = null;
       if (wMeet.length > 0) {
@@ -1418,9 +1503,30 @@ export default function TutorAdmin() {
     }
 
     const filteredQc = qcRecords.filter((q) => {
-      if (q.evaluation_score === null || q.evaluation_score === undefined) return false;
-      if (targetYear !== null && Number(q.period_year) !== targetYear) return false;
-      if (targetMonth !== null && Number(q.period_month) !== targetMonth) return false;
+      const score = Number(q.evaluation_score ?? q.score ?? q.total_score);
+      if (Number.isNaN(score)) return false;
+
+      const rawDate = q.evaluation_date || q.lesson_date || q.created_at;
+      const ymd = extractYearMonthDay(rawDate);
+
+      const qYear =
+        (q.period_year ? Number(q.period_year) : null) ||
+        (String(q.period || q.qc_period || '').match(/\b(20\d{2})\b/)?.[1]
+          ? Number(String(q.period || q.qc_period || '').match(/\b(20\d{2})\b/)[1])
+          : null) ||
+        ymd?.year ||
+        null;
+
+      const qMonth =
+        parseMonthNumber(q.period_month) ||
+        parseMonthNumber(q.period) ||
+        parseMonthNumber(q.qc_period) ||
+        ymd?.month ||
+        null;
+
+      if (targetYear !== null && qYear !== null && qYear !== targetYear) return false;
+      if (targetMonth !== null && qMonth !== null && qMonth !== targetMonth) return false;
+
       const qCourse = getCourseLabel(q);
       if (selectedCourse !== 'all' && qCourse !== 'Uncategorized' && qCourse !== selectedCourse) {
         return false;
@@ -1429,25 +1535,25 @@ export default function TutorAdmin() {
       return true;
     });
 
+    const getScore = (q) => Number(q.evaluation_score ?? q.score ?? q.total_score ?? 0);
+
     const calcAvg = (arr) =>
       arr.length > 0
-        ? Number(
-            (arr.reduce((sum, q) => sum + Number(q.evaluation_score || 0), 0) / arr.length).toFixed(1)
-          )
+        ? Number((arr.reduce((sum, q) => sum + getScore(q), 0) / arr.length).toFixed(1))
         : null;
 
     const p1List = filteredQc.filter((q) => {
       const p = String(q.period || q.qc_period || '').toLowerCase();
-      if (p.includes('1') && !p.includes('2')) return true;
-      const day = Number(String(q.evaluation_date || q.created_at || '').split('-')[2] || 1);
-      return day <= 15;
+      if (p.includes('1') && !p.includes('2') && !p.includes('16')) return true;
+      const ymd = extractYearMonthDay(q.evaluation_date || q.lesson_date || q.created_at);
+      return (ymd?.day || 1) <= 15;
     });
 
     const p2List = filteredQc.filter((q) => {
       const p = String(q.period || q.qc_period || '').toLowerCase();
-      if (p.includes('2')) return true;
-      const day = Number(String(q.evaluation_date || q.created_at || '').split('-')[2] || 16);
-      return day > 15;
+      if (p.includes('2') || p.includes('16')) return true;
+      const ymd = extractYearMonthDay(q.evaluation_date || q.lesson_date || q.created_at);
+      return (ymd?.day || 1) > 15;
     });
 
     const overallAvg = calcAvg(filteredQc);
@@ -1552,7 +1658,7 @@ export default function TutorAdmin() {
       {/* Filter Bar */}
       <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
-          <Select value={selectedMonth} onValueChange={setSelectedMonth}>
+          <Select value={selectedMonth} onValueChange={handleMonthChange}>
             <SelectTrigger>
               <SelectValue placeholder="Month" />
             </SelectTrigger>
@@ -1566,7 +1672,7 @@ export default function TutorAdmin() {
             </SelectContent>
           </Select>
 
-          <Select value={selectedYear} onValueChange={setSelectedYear}>
+          <Select value={selectedYear} onValueChange={handleYearChange}>
             <SelectTrigger>
               <SelectValue placeholder="Year" />
             </SelectTrigger>
@@ -1869,7 +1975,10 @@ export default function TutorAdmin() {
                     </thead>
                     <tbody className="divide-y divide-border">
                       {scheduleMetrics.weeklyBreakdown.map((w) => (
-                        <tr key={w.week}>
+                        <tr
+                          key={w.week}
+                          className={selectedWeek === w.week ? 'bg-primary/5 font-semibold' : ''}
+                        >
                           <td className="py-3 font-medium text-foreground">{w.period}</td>
                           <td className="py-3 text-center font-semibold text-indigo-600">{w.conducted}</td>
                           <td className="py-3 text-center text-muted-foreground">{w.group}</td>
@@ -2036,7 +2145,6 @@ export default function TutorAdmin() {
           </DialogHeader>
 
           <div className="space-y-4 pt-1">
-            {/* Target Month & Year Selector */}
             <div className="rounded-xl bg-secondary/40 border border-border p-3 space-y-2.5">
               <div className="text-xs font-semibold text-foreground">
                 Target Month &amp; Year in Supabase
