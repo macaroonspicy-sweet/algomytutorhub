@@ -302,14 +302,14 @@ const parseIsoDate = (rawVal) => {
     const dd = dotOrSlashMatch[1].padStart(2, '0');
     const mm = dotOrSlashMatch[2].padStart(2, '0');
     const yyyy = dotOrSlashMatch[3];
-    return `${yyyy}-${mm}-${dd}`;
+    return `yyyy-{mm}-${dd}`;
   }
   const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
     const yyyy = ymdMatch[1];
     const mm = ymdMatch[2].padStart(2, '0');
     const dd = ymdMatch[3].padStart(2, '0');
-    return `${yyyy}-${mm}-${dd}`;
+    return `yyyy-{mm}-${dd}`;
   }
   const parsed = new Date(str);
   if (!Number.isNaN(parsed.getTime())) {
@@ -323,7 +323,7 @@ const parseLessonTime = (rawTime, rawDatetime) => {
   const match = source.match(/(\d{1,2}:\d{2})/);
   if (!match) return null;
   const [hh, mm] = match[1].split(':');
-  return `${hh.padStart(2, '0')}:${mm}`;
+  return `hh.padStart(2,'0'):{mm}`;
 };
 
 const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
@@ -333,13 +333,13 @@ const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
     const yyyy = rawDatetime.getFullYear();
     const hh = String(rawDatetime.getHours()).padStart(2, '0');
     const min = String(rawDatetime.getMinutes()).padStart(2, '0');
-    return `${dd}.${mm}.${yyyy} ${hh}:${min}`;
+    return `dd.{mm}.${yyyy} hh:{min}`;
   }
   const dtStr = String(rawDatetime || '').trim();
   if (dtStr) return dtStr;
   if (isoDate && lessonTime) {
     const [yyyy, mm, dd] = isoDate.split('-');
-    return `${dd}.${mm}.${yyyy} ${lessonTime}`;
+    return `dd.{mm}.${yyyy} ${lessonTime}`;
   }
   if (isoDate) return isoDate;
   return null;
@@ -908,7 +908,7 @@ export default function TutorAdmin() {
 
     filteredSchedules.forEach((r) => {
       const cName = getCourseLabel(r);
-      const classKey = r.group_id || r.group_title || r.group_code || `${cName}-${r.lesson_teacher}-${r.id}`;
+      const classKey = r.group_id || r.group_title || r.group_code || `cName-{r.lesson_teacher}-${r.id}`;
       const kids = parseExpectedStudentsCount(r);
       const conductedFlag = isLessonConducted(r);
 
@@ -1167,10 +1167,10 @@ export default function TutorAdmin() {
       const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
       const summaryRows = [
-        { Metric: 'Lessons Conducted', Value: scheduleMetrics.conductedCount, Detail: `Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)` },
-        { Metric: 'Student Attendance', Value: `${scheduleMetrics.attendancePct}%`, Detail: `${scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended` },
+        { Metric: 'Lessons Conducted', Value: scheduleMetrics.conductedCount, Detail: `Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)` },
+        { Metric: 'Student Attendance', Value: `scheduleMetrics.attendancePct%`,Detail:`{scheduleMetrics.totalAttended} / ${scheduleMetrics.totalEnrolled} students attended` },
         { Metric: 'Discipline (75/25)', Value: disciplineMetrics.overallPct !== null ? `${disciplineMetrics.overallPct}%` : '-', Detail: `Monthly Feedback: ${disciplineMetrics.fbPct ?? '-'}% | Meeting Presence: ${disciplineMetrics.meetPct ?? '-'}%` },
-        { Metric: 'QC Result Avg', Value: qcMetrics.overallAvg ?? '-', Detail: `Period 1: ${qcMetrics.p1Avg ?? '-'} (${qcMetrics.p1Count}) | Period 2: ${qcMetrics.p2Avg ?? '-'} (${qcMetrics.p2Count})` },
+        { Metric: 'QC Result Avg', Value: qcMetrics.overallAvg ?? '-', Detail: `Period 1: qcMetrics.p1Avg??'-'({qcMetrics.p1Count}) | Period 2: qcMetrics.p2Avg??'-'({qcMetrics.p2Count})` },
       ];
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(summaryRows), 'KPI Summary');
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(scheduleMetrics.weeklyBreakdown), 'Weekly Attendance');
@@ -1335,7 +1335,7 @@ export default function TutorAdmin() {
               iconBg="bg-indigo-600"
               value={scheduleMetrics.conductedCount}
               title="Lessons Conducted"
-              subtitle={`Out of ${scheduleMetrics.totalSchedules} schedules (${scheduleMetrics.completionPct}%)`}
+              subtitle={`Out of scheduleMetrics.totalSchedulesschedules({scheduleMetrics.completionPct}%)`}
               sparkData={scheduleMetrics.weeklyBreakdown.map((w) => ({ name: w.week, value: w.conducted }))}
               sparkStroke="#4f46e5"
               progressPct={scheduleMetrics.completionPct}
@@ -1957,3 +1957,4 @@ export default function TutorAdmin() {
     </div>
   );
 }
+
