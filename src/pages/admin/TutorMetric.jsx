@@ -46,6 +46,12 @@ const MONTHS = [
   { value: '12', label: 'December' },
 ];
 
+// Composite Metric Weights
+const ATTENDANCE_WEIGHT = 0.25;
+const QUALITY_WEIGHT = 0.60;
+const DISCIPLINE_WEIGHT = 0.15;
+
+// Discipline Sub-weights
 const FEEDBACK_WEIGHT = 0.75;
 const MEETING_WEIGHT = 0.25;
 
@@ -147,19 +153,23 @@ const isLessonConducted = (r) => {
   return pct > 0 && attended >= 1;
 };
 
-// Rumus: (Attendance + Discipline + QC) / 3
-const calcCompositeDividedByThree = (attendancePct, disciplinePct, qcAvg) => {
+// Formula: (Attendance * 25%) + (Quality * 60%) + (Discipline * 15%)
+const calcWeightedComposite = (attendancePct, disciplinePct, qcAvg) => {
   const a =
     attendancePct !== null && attendancePct !== undefined && !Number.isNaN(attendancePct)
       ? Number(attendancePct)
       : 0;
+  const q =
+    qcAvg !== null && qcAvg !== undefined && !Number.isNaN(qcAvg) ? Number(qcAvg) : 0;
   const d =
     disciplinePct !== null && disciplinePct !== undefined && !Number.isNaN(disciplinePct)
       ? Number(disciplinePct)
       : 0;
-  const q =
-    qcAvg !== null && qcAvg !== undefined && !Number.isNaN(qcAvg) ? Number(qcAvg) : 0;
-  return Number(((a + d + q) / 3).toFixed(2));
+
+  const weightedScore =
+    a * ATTENDANCE_WEIGHT + q * QUALITY_WEIGHT + d * DISCIPLINE_WEIGHT;
+
+  return Number(weightedScore.toFixed(2));
 };
 
 const getQcTimestamp = (q) => {
@@ -463,7 +473,7 @@ export default function TutorMetric() {
       );
       const complaintCount = tComplaints.length;
 
-      const compositeScore = calcCompositeDividedByThree(attendancePct, disciplinePct, qcAvg);
+      const compositeScore = calcWeightedComposite(attendancePct, disciplinePct, qcAvg);
       const status = getPerformanceStatus(compositeScore);
 
       return {
@@ -580,14 +590,14 @@ export default function TutorMetric() {
         Tutor: t.tutorName,
         'Conducted Lessons': t.conductedCount,
         'Kids Attended': `${t.totalAttended}/${t.totalExpected}`,
-        'Attendance (%)': t.attendancePct ?? '-',
+        'Attendance (25%)': t.attendancePct ?? '-',
+        'Quality / QC (60%)': t.qcAvg ?? '-',
+        'QC Mode': qcMode,
         'Monthly Feedback (%)': t.fbPct ?? '-',
         'Meeting Presence (%)': t.meetPct ?? '-',
-        'Discipline (%)': t.disciplinePct ?? '-',
-        'QC Score': t.qcAvg ?? '-',
-        'QC Mode': qcMode,
+        'Discipline (15%)': t.disciplinePct ?? '-',
         Complaints: t.complaintCount,
-        'Composite ((Att+Disc+QC)/3)': t.compositeScore ?? '-',
+        'Composite (25% Att + 60% QC + 15% Disc)': t.compositeScore ?? '-',
         Status: t.status.label,
       }));
       XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'Tutor Metrics');
@@ -610,7 +620,7 @@ export default function TutorMetric() {
             Tutor Metric
           </h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Sorted highest to lowest by (Attendance + Discipline + QC) / 3. Click any metric cell for breakdown.
+            Weighted score: Attendance (25%) + Quality (60%) + Discipline (15%). Click any metric cell for breakdown.
           </p>
         </div>
 
@@ -676,10 +686,10 @@ export default function TutorMetric() {
               <SelectValue placeholder="Sort By" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="composite_desc">Composite ((A+D+Q)/3) High–Low</SelectItem>
+              <SelectItem value="composite_desc">Composite (25/60/15) High–Low</SelectItem>
               <SelectItem value="attendance_desc">Attendance % (High–Low)</SelectItem>
+              <SelectItem value="qc_desc">Quality / QC Score (High–Low)</SelectItem>
               <SelectItem value="discipline_desc">Discipline % (High–Low)</SelectItem>
-              <SelectItem value="qc_desc">QC Score (High–Low)</SelectItem>
               <SelectItem value="complaint_desc">Complaints (High–Low)</SelectItem>
               <SelectItem value="conducted_desc">Conducted Lessons (High–Low)</SelectItem>
               <SelectItem value="name_asc">Tutor Name (A–Z)</SelectItem>
@@ -728,9 +738,26 @@ export default function TutorMetric() {
           </div>
           <div>
             <div className="text-2xl font-bold text-foreground">{summaryKpis.avgAttendance}%</div>
-            <div className="text-xs font-semibold text-foreground">Avg Attendance</div>
+            <div className="text-xs font-semibold text-foreground">Avg Attendance (25%)</div>
             <div className="text-[11px] text-muted-foreground">
               {summaryKpis.totalAtt}/{summaryKpis.totalExp} kids attended
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-card border border-border rounded-2xl p-4 flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-xl bg-amber-500 flex items-center justify-center flex-shrink-0">
+            <Star className="w-5 h-5 text-white" />
+          </div>
+          <div>
+            <div className="text-2xl font-bold text-foreground">{summaryKpis.avgQc}</div>
+            <div className="text-xs font-semibold text-foreground">Avg Quality (60%)</div>
+            <div className="text-[11px] text-muted-foreground">
+              {qcMode === 'prev_month'
+                ? 'Last month QC (SOP)'
+                : qcMode === 'latest_evaluated'
+                ? 'Latest evaluated QC'
+                : 'All evaluated QC'}
             </div>
           </div>
         </div>
@@ -741,25 +768,8 @@ export default function TutorMetric() {
           </div>
           <div>
             <div className="text-2xl font-bold text-foreground">{summaryKpis.avgDiscipline}%</div>
-            <div className="text-xs font-semibold text-foreground">Avg Discipline</div>
+            <div className="text-xs font-semibold text-foreground">Avg Discipline (15%)</div>
             <div className="text-[11px] text-muted-foreground">75% Feedback + 25% Meeting</div>
-          </div>
-        </div>
-
-        <div className="bg-card border border-border rounded-2xl p-4 flex items-center gap-3.5">
-          <div className="w-11 h-11 rounded-xl bg-amber-500 flex items-center justify-center flex-shrink-0">
-            <Star className="w-5 h-5 text-white" />
-          </div>
-          <div>
-            <div className="text-2xl font-bold text-foreground">{summaryKpis.avgQc}</div>
-            <div className="text-xs font-semibold text-foreground">Avg QC Quality</div>
-            <div className="text-[11px] text-muted-foreground">
-              {qcMode === 'prev_month'
-                ? 'Last month QC (SOP)'
-                : qcMode === 'latest_evaluated'
-                ? 'Latest evaluated QC'
-                : 'All evaluated QC'}
-            </div>
           </div>
         </div>
       </div>
@@ -776,9 +786,9 @@ export default function TutorMetric() {
               <tr className="text-left">
                 <th className="py-3 font-semibold">#</th>
                 <th className="py-3 font-semibold">Tutor Name</th>
-                <th className="py-3 font-semibold text-center">Attendance</th>
-                <th className="py-3 font-semibold text-center">Discipline</th>
-                <th className="py-3 font-semibold text-center">QC</th>
+                <th className="py-3 font-semibold text-center">Attendance (25%)</th>
+                <th className="py-3 font-semibold text-center">Quality (60%)</th>
+                <th className="py-3 font-semibold text-center">Discipline (15%)</th>
                 <th className="py-3 font-semibold text-center">Complaint</th>
                 <th className="py-3 font-semibold text-center">
                   <span className="inline-flex items-center gap-1">
@@ -814,20 +824,20 @@ export default function TutorMetric() {
                     <td className="py-3 text-center">
                       <button
                         type="button"
-                        onClick={() => setDetailModal({ type: 'discipline', tutor: t })}
-                        className="font-bold text-violet-600 hover:underline cursor-pointer"
+                        onClick={() => setDetailModal({ type: 'qc', tutor: t })}
+                        className="font-bold text-amber-600 hover:underline cursor-pointer"
                       >
-                        {t.disciplinePct !== null ? `${t.disciplinePct}%` : '-'}
+                        {t.qcAvg !== null ? t.qcAvg : '-'}
                       </button>
                     </td>
 
                     <td className="py-3 text-center">
                       <button
                         type="button"
-                        onClick={() => setDetailModal({ type: 'qc', tutor: t })}
-                        className="font-bold text-amber-600 hover:underline cursor-pointer"
+                        onClick={() => setDetailModal({ type: 'discipline', tutor: t })}
+                        className="font-bold text-violet-600 hover:underline cursor-pointer"
                       >
-                        {t.qcAvg !== null ? t.qcAvg : '-'}
+                        {t.disciplinePct !== null ? `${t.disciplinePct}%` : '-'}
                       </button>
                     </td>
 
@@ -881,9 +891,9 @@ export default function TutorMetric() {
               {detailModal?.type === 'status' && <Award className="w-5 h-5 text-primary" />}
               <span>
                 {activeTutor?.tutorName} —{' '}
-                {detailModal?.type === 'attendance' && 'Attendance Detail'}
-                {detailModal?.type === 'discipline' && 'Discipline Breakdown'}
-                {detailModal?.type === 'qc' && 'QC Evaluation Detail'}
+                {detailModal?.type === 'attendance' && 'Attendance Detail (25%)'}
+                {detailModal?.type === 'discipline' && 'Discipline Breakdown (15%)'}
+                {detailModal?.type === 'qc' && 'Quality / QC Detail (60%)'}
                 {detailModal?.type === 'complaint' && 'Complaint Detail'}
                 {detailModal?.type === 'status' && 'Performance Status Detail'}
               </span>
@@ -897,6 +907,9 @@ export default function TutorMetric() {
                   <div className="text-teal-700 font-medium">Attendance Ratio</div>
                   <div className="text-2xl font-bold text-teal-900 mt-0.5">
                     {activeTutor.attendancePct !== null ? `${activeTutor.attendancePct}%` : '-'}
+                  </div>
+                  <div className="text-[11px] text-teal-700 mt-0.5">
+                    Weight: 25% ({activeTutor.attendancePct !== null ? (activeTutor.attendancePct * ATTENDANCE_WEIGHT).toFixed(2) : '0'} pts)
                   </div>
                 </div>
 
@@ -922,9 +935,10 @@ export default function TutorMetric() {
             <div className="space-y-3 text-xs pt-1">
               <div className="p-3.5 rounded-xl bg-violet-50 border border-violet-200 flex items-center justify-between">
                 <div>
-                  <div className="text-violet-700 font-medium">Combined Discipline (75% FB + 25% Meeting)</div>
+                  <div className="text-violet-700 font-medium">Combined Discipline (15% of Total Metric)</div>
                   <div className="text-[11px] text-violet-600 mt-0.5">
-                    Monthly Feedback &amp; Meeting Presence weighted score
+                    75% Monthly Feedback + 25% Meeting Presence · Contributes{' '}
+                    {activeTutor.disciplinePct !== null ? (activeTutor.disciplinePct * DISCIPLINE_WEIGHT).toFixed(2) : '0'} pts
                   </div>
                 </div>
                 <div className="text-2xl font-bold text-violet-900">
@@ -961,7 +975,7 @@ export default function TutorMetric() {
               <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex items-center justify-between">
                 <div>
                   <div className="text-amber-800 font-medium">
-                    QC Score (
+                    Quality / QC Score (60% of Total Metric ·{' '}
                     {qcMode === 'prev_month'
                       ? 'Last Month SOP'
                       : qcMode === 'latest_evaluated'
@@ -970,7 +984,8 @@ export default function TutorMetric() {
                     )
                   </div>
                   <div className="text-[11px] text-amber-700 mt-0.5">
-                    {activeTutor.qcCount} evaluated QC record(s) found
+                    {activeTutor.qcCount} evaluated QC record(s) · Contributes{' '}
+                    {activeTutor.qcAvg !== null ? (activeTutor.qcAvg * QUALITY_WEIGHT).toFixed(2) : '0'} pts
                   </div>
                 </div>
                 <div className="text-2xl font-bold text-amber-950">
@@ -1040,7 +1055,7 @@ export default function TutorMetric() {
               <div className="p-3.5 rounded-xl bg-secondary border border-border flex items-center justify-between">
                 <div>
                   <div className="text-muted-foreground font-medium">
-                    Composite ((Attendance + Discipline + QC) / 3)
+                    Composite (25% Attendance + 60% Quality + 15% Discipline)
                   </div>
                   <div className="text-2xl font-bold text-foreground mt-0.5">
                     {activeTutor.compositeScore !== null ? activeTutor.compositeScore : '-'}
@@ -1055,21 +1070,30 @@ export default function TutorMetric() {
 
               <div className="grid grid-cols-3 gap-2 text-center">
                 <div className="p-2.5 rounded-xl bg-secondary/50 border border-border">
-                  <div className="text-[11px] text-muted-foreground">Attendance</div>
+                  <div className="text-[11px] text-muted-foreground">Attendance (25%)</div>
                   <div className="font-bold text-teal-600 mt-0.5">
                     {activeTutor.attendancePct !== null ? `${activeTutor.attendancePct}%` : '-'}
                   </div>
-                </div>
-                <div className="p-2.5 rounded-xl bg-secondary/50 border border-border">
-                  <div className="text-[11px] text-muted-foreground">Discipline</div>
-                  <div className="font-bold text-violet-600 mt-0.5">
-                    {activeTutor.disciplinePct !== null ? `${activeTutor.disciplinePct}%` : '-'}
+                  <div className="text-[10px] text-muted-foreground mt-0.5">
+                    {activeTutor.attendancePct !== null ? `+${(activeTutor.attendancePct * ATTENDANCE_WEIGHT).toFixed(2)}` : '+0.00'}
                   </div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-secondary/50 border border-border">
-                  <div className="text-[11px] text-muted-foreground">QC</div>
+                  <div className="text-[11px] text-muted-foreground">Quality (60%)</div>
                   <div className="font-bold text-amber-600 mt-0.5">
                     {activeTutor.qcAvg !== null ? activeTutor.qcAvg : '-'}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground mt-0.5">
+                    {activeTutor.qcAvg !== null ? `+${(activeTutor.qcAvg * QUALITY_WEIGHT).toFixed(2)}` : '+0.00'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-secondary/50 border border-border">
+                  <div className="text-[11px] text-muted-foreground">Discipline (15%)</div>
+                  <div className="font-bold text-violet-600 mt-0.5">
+                    {activeTutor.disciplinePct !== null ? `${activeTutor.disciplinePct}%` : '-'}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground mt-0.5">
+                    {activeTutor.disciplinePct !== null ? `+${(activeTutor.disciplinePct * DISCIPLINE_WEIGHT).toFixed(2)}` : '+0.00'}
                   </div>
                 </div>
               </div>
