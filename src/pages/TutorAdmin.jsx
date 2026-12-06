@@ -243,7 +243,6 @@ const pickCell = (row, keys) => {
       return row[k];
     }
   }
-  // Fallback case-insensitive + trim key matching
   const rowKeys = Object.keys(row || {});
   for (const target of keys) {
     const cleanTarget = target.trim().toLowerCase();
@@ -295,7 +294,6 @@ const resolveLessonTitle = (row, groupTitle = '', lessonNumber = null) => {
   return 'Untitled Lesson';
 };
 
-// Konversi Excel serial date (contoh: 45997) ke Date JS yang akurat
 const excelSerialToDate = (serial) => {
   const utcDays = Math.floor(serial - 25569);
   const utcValue = utcDays * 86400;
@@ -316,7 +314,7 @@ const excelSerialToDate = (serial) => {
   );
 };
 
-const parseIsoDate = (rawVal) => {
+const parseIsoDate = (rawVal, preferredMonth = null) => {
   if (rawVal === null || rawVal === undefined || rawVal === '') return null;
 
   if (typeof rawVal === 'number' && rawVal > 20000 && rawVal < 100000) {
@@ -338,7 +336,6 @@ const parseIsoDate = (rawVal) => {
 
   const str = String(rawVal).replace(/\u00a0/g, ' ').trim();
 
-  // Cek jika string adalah angka Excel serial
   if (/^\d{5}(\.\d+)?$/.test(str)) {
     const d = excelSerialToDate(Number(str));
     if (!Number.isNaN(d.getTime())) {
@@ -349,15 +346,6 @@ const parseIsoDate = (rawVal) => {
     }
   }
 
-  // Format DD.MM.YYYY atau DD/MM/YYYY atau DD-MM-YYYY
-  const dotOrSlashMatch = str.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/);
-  if (dotOrSlashMatch) {
-    const dd = dotOrSlashMatch[1].padStart(2, '0');
-    const mm = dotOrSlashMatch[2].padStart(2, '0');
-    const yyyy = dotOrSlashMatch[3];
-    return `${yyyy}-${mm}-${dd}`;
-  }
-
   // Format YYYY-MM-DD atau YYYY/MM/DD
   const ymdMatch = str.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})/);
   if (ymdMatch) {
@@ -365,6 +353,42 @@ const parseIsoDate = (rawVal) => {
     const mm = ymdMatch[2].padStart(2, '0');
     const dd = ymdMatch[3].padStart(2, '0');
     return `${yyyy}-${mm}-${dd}`;
+  }
+
+  // Format DD.MM.YYYY / MM/DD/YYYY / DD-MM-YYYY
+  const dmyOrMdyMatch = str.match(/^(\d{1,2})([./-])(\d{1,2})\2(\d{4})/);
+  if (dmyOrMdyMatch) {
+    const part1 = Number(dmyOrMdyMatch[1]);
+    const sep = dmyOrMdyMatch[2];
+    const part2 = Number(dmyOrMdyMatch[3]);
+    const yyyy = dmyOrMdyMatch[4];
+
+    let mm = part2;
+    let dd = part1;
+
+    if (part1 > 12) {
+      // Pasti DD/MM/YYYY (contoh: 25/12/2026)
+      dd = part1;
+      mm = part2;
+    } else if (part2 > 12) {
+      // Pasti MM/DD/YYYY (contoh: 12/25/2026)
+      mm = part1;
+      dd = part2;
+    } else if (preferredMonth && part1 === Number(preferredMonth)) {
+      // Ambigu (misal 12/06/2026 saat filter bulan Desember = 12) -> pakai MM/DD/YYYY
+      mm = part1;
+      dd = part2;
+    } else if (preferredMonth && part2 === Number(preferredMonth)) {
+      // Ambigu (misal 06/12/2026 saat filter bulan Desember = 12) -> pakai DD/MM/YYYY
+      dd = part1;
+      mm = part2;
+    } else if (sep === '/') {
+      // Default format export BO LMS dengan '/' adalah MM/DD/YYYY
+      mm = part1;
+      dd = part2;
+    }
+
+    return `${yyyy}-${String(mm).padStart(2, '0')}-${String(dd).padStart(2, '0')}`;
   }
 
   const parsed = new Date(str);
@@ -600,7 +624,7 @@ export default function TutorAdmin() {
     try {
       const XLSX = await import('xlsx');
       const buffer = await file.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+      const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
       const validRows = Array.isArray(rows)
@@ -645,7 +669,7 @@ export default function TutorAdmin() {
     try {
       const XLSX = await import('xlsx');
       const buffer = await selectedImportFile.arrayBuffer();
-      const workbook = XLSX.read(buffer, { type: 'array', cellDates: true });
+      const workbook = XLSX.read(buffer, { type: 'array', cellDates: false });
       const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
       const rows = XLSX.utils.sheet_to_json(firstSheet, { defval: '' });
 
@@ -653,6 +677,8 @@ export default function TutorAdmin() {
         toast.warning('No rows found in the selected file');
         return;
       }
+
+      const activeMonthHint = selectedMonth !== 'all' ? Number(selectedMonth) : null;
 
       const mappedRows = rows
         .map((row, idx) => {
@@ -716,7 +742,7 @@ export default function TutorAdmin() {
             'Start Time',
           ]);
 
-          const isoDate = parseIsoDate(rawDate || rawDatetime);
+          const isoDate = parseIsoDate(rawDate || rawDatetime, activeMonthHint);
           const dateParts = isoDate ? isoDate.split('-') : [];
           const lessonTime = parseLessonTime(rawTime, rawDatetime || rawDate);
           const lessonDatetime = formatLessonDatetime(rawDatetime, isoDate, lessonTime);
@@ -897,7 +923,6 @@ export default function TutorAdmin() {
           continue;
         }
 
-        // Jika upsert gagal karena constraint/RLS, coba fallback dengan sub-batch kecil (25) agar URL tidak terlalu panjang
         console.warn('Upsert failed, trying safe sub-batch fallback:', upsertErr.message);
 
         const subSize = 25;
@@ -959,7 +984,6 @@ export default function TutorAdmin() {
         }
       }
 
-      // Auto-arahkan filter bulan & tahun ke data yang baru di-import supaya langsung terlihat
       const firstImported = dedupedRows[0];
       const nextYear = firstImported?.lesson_year ? String(firstImported.lesson_year) : selectedYear;
       const nextMonth = firstImported?.lesson_month ? String(firstImported.lesson_month) : selectedMonth;
