@@ -15,6 +15,7 @@ import {
   Pencil,
   Trash2,
   Check,
+  RotateCcw,
   Filter,
   CheckCircle2,
   CalendarClock,
@@ -32,6 +33,9 @@ import Pagination from '@/components/ui/pagination';
 import { assignmentStatus, fmtDate, FEEDBACK_STATUS_META, weekBounds } from '@/lib/workflowUtils';
 
 const ITEMS_PER_PAGE = 6;
+
+const ASSIGNMENT_COLUMNS =
+  'id, week_start_date, week_end_date, class_name, class_code, student_name, course_name, tutor_id, tutor_name, student_count, lesson_number, month, status, is_done, notes, completed_by_name, completed_at, completed_date, created_date';
 
 const classKeyOf = (item) => item.class_name || item.class_code || item.student_name || '';
 
@@ -80,13 +84,10 @@ export default function WeeklyFeedback() {
   const canManage = hasPermission('weekly_feedback');
   const isTutorOnly = currentUser?.role === 'Tutor';
 
-  // Untuk Admin/TL, default kosong ('') sampai user memilih Month / Tutor / Search
-  // Untuk Tutor, otomatis ke bulan berjalan agar langsung melihat tugasnya sendiri
   const monthOptions = useMemo(() => buildMonthOptions(), []);
   const [selectedMonth, setSelectedMonth] = useState(() => (isTutorOnly ? getCurrentMonthKey() : ''));
   const [week, setWeek] = useState('all');
 
-  // Filter lanjutan
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
   const [tutor, setTutor] = useState('all');
@@ -101,7 +102,6 @@ export default function WeeklyFeedback() {
   const [busyId, setBusyId] = useState('');
   const [templateLoading, setTemplateLoading] = useState(false);
 
-  // Muat daftar tutor sekali saat mount (untuk non-Tutor)
   useEffect(() => {
     if (!currentUser?.id || isTutorOnly) return;
     supabase
@@ -114,7 +114,6 @@ export default function WeeklyFeedback() {
       });
   }, [currentUser?.id, isTutorOnly]);
 
-  // Cek apakah user sudah memilih kriteria untuk memunculkan daftar
   const hasActiveSelection = useMemo(() => {
     if (isTutorOnly) return true;
     return Boolean(selectedMonth) || tutor !== 'all' || search.trim().length > 0;
@@ -134,9 +133,7 @@ export default function WeeklyFeedback() {
     try {
       let query = supabase
         .from('WeeklyFeedbackAssignment')
-        .select(
-          'id, week_start_date, week_end_date, class_name, class_code, student_name, course_name, tutor_id, tutor_name, student_count, status, is_done, notes, completed_by_name, completed_at, completed_date, created_date'
-        )
+        .select(ASSIGNMENT_COLUMNS)
         .order('week_start_date', { ascending: false })
         .order('created_date', { ascending: false });
 
@@ -160,69 +157,15 @@ export default function WeeklyFeedback() {
       }
 
       const fetchedAssignments = fetchedAssignmentsRaw || [];
+      setItems(fetchedAssignments);
 
-      // Auto-complete hanya untuk assignment yang masih pending/overdue
-      const pendingClassCodes = [
-        ...new Set(
-          fetchedAssignments
-            .filter((a) => !['completed', 'done_overdue', 'rescheduled'].includes(String(a.status || '').toLowerCase()))
-            .map((a) => a.class_code || a.class_name)
-            .filter(Boolean)
-        ),
-      ];
-
-      let fetchedRecords = [];
-      if (pendingClassCodes.length > 0) {
-        const { data: recordsData } = await supabase
-          .from('FeedbackRecord')
-          .select('class_code, created_date')
-          .in('class_code', pendingClassCodes);
-        fetchedRecords = recordsData || [];
-      }
-
-      const updatedAssignments = fetchedAssignments.map((assignment) => {
-        const currentSt = String(assignment.status || '').toLowerCase();
-        if (['completed', 'done_overdue', 'rescheduled'].includes(currentSt)) return assignment;
-
-        const targetCode = assignment.class_code || assignment.class_name;
-        const filledCount = fetchedRecords.filter((r) => r.class_code && r.class_code === targetCode).length;
-        const targetCount = assignment.student_count || 1;
-
-        if (filledCount >= targetCount && filledCount > 0) {
-          const nowIso = new Date().toISOString();
-          const nextStatus = isPastWeekDeadline(assignment) ? 'done_overdue' : 'completed';
-
-          supabase
-            .from('WeeklyFeedbackAssignment')
-            .update({
-              status: nextStatus,
-              is_done: true,
-              completed_at: nowIso,
-              completed_date: nowIso,
-              updated_date: nowIso,
-            })
-            .eq('id', assignment.id)
-            .then();
-
-          return {
-            ...assignment,
-            status: nextStatus,
-            is_done: true,
-            completed_at: nowIso,
-          };
-        }
-        return assignment;
-      });
-
-      setItems(updatedAssignments);
-
-      const uniqueClassesList = [...new Set(updatedAssignments.map(classKeyOf).filter(Boolean))];
-      const uniqueCoursesList = [...new Set(updatedAssignments.map((i) => i.course_name).filter(Boolean))];
+      const uniqueClassesList = [...new Set(fetchedAssignments.map(classKeyOf).filter(Boolean))];
+      const uniqueCoursesList = [...new Set(fetchedAssignments.map((i) => i.course_name).filter(Boolean))];
       setClasses(uniqueClassesList);
       setCourses(uniqueCoursesList);
 
       const availableWeeks = [
-        ...new Set(updatedAssignments.map((i) => i.week_start_date?.slice(0, 10)).filter(Boolean)),
+        ...new Set(fetchedAssignments.map((i) => i.week_start_date?.slice(0, 10)).filter(Boolean)),
       ];
       if (week !== 'all' && !availableWeeks.includes(week)) {
         setWeek('all');
@@ -337,7 +280,7 @@ export default function WeeklyFeedback() {
       const nowIso = new Date().toISOString();
       const nextStatus = isPastWeekDeadline(item) ? 'done_overdue' : 'completed';
 
-      const { error } = await supabase
+      const { data, error } = await supabase
         .from('WeeklyFeedbackAssignment')
         .update({
           status: nextStatus,
@@ -347,13 +290,65 @@ export default function WeeklyFeedback() {
           completed_date: nowIso,
           updated_date: nowIso,
         })
-        .eq('id', item.id);
+        .eq('id', item.id)
+        .select('id');
 
       if (error) throw error;
+      if (!data || data.length === 0) {
+        throw new Error('Update blocked by database permission (RLS).');
+      }
+
       toast.success(nextStatus === 'done_overdue' ? 'Marked as Done Overdue' : 'Marked as completed');
       loadAssignments();
     } catch (err) {
       toast.error('Could not update status', { description: err.message });
+    } finally {
+      setBusyId('');
+    }
+  };
+
+  const resetToPending = async (item) => {
+    setBusyId(item.id);
+    try {
+      const nowIso = new Date().toISOString();
+
+      const { data, error } = await supabase
+        .from('WeeklyFeedbackAssignment')
+        .update({
+          status: 'pending',
+          is_done: false,
+          completed_count: 0,
+          completed_by_name: null,
+          completed_at: null,
+          completed_date: null,
+          updated_date: nowIso,
+        })
+        .eq('id', item.id)
+        .select('id');
+
+      if (error) throw error;
+      if (!data || data.length === 0) {
+        throw new Error('Update blocked by database permission (RLS).');
+      }
+
+      setItems((prev) =>
+        prev.map((row) =>
+          row.id === item.id
+            ? {
+                ...row,
+                status: 'pending',
+                is_done: false,
+                completed_count: 0,
+                completed_by_name: null,
+                completed_at: null,
+                completed_date: null,
+              }
+            : row
+        )
+      );
+      toast.success('Status reset to Pending');
+    } catch (err) {
+      toast.error('Could not reset status', { description: err.message });
     } finally {
       setBusyId('');
     }
@@ -436,7 +431,13 @@ export default function WeeklyFeedback() {
     search,
   };
 
-  const anyFilter = search || (isTutorOnly ? false : Boolean(selectedMonth)) || week !== 'all' || classFilter !== 'all' || tutor !== 'all' || status !== 'all';
+  const anyFilter =
+    search ||
+    (isTutorOnly ? false : Boolean(selectedMonth)) ||
+    week !== 'all' ||
+    classFilter !== 'all' ||
+    tutor !== 'all' ||
+    status !== 'all';
 
   return (
     <div className="space-y-6">
@@ -679,6 +680,7 @@ export default function WeeklyFeedback() {
                       const st = assignmentStatus(item);
                       const meta = FEEDBACK_STATUS_META[st] || { label: st, className: 'bg-muted text-muted-foreground' };
                       const isFinished = st === 'completed' || st === 'done_overdue';
+                      const canResetPending = canManage && (isFinished || st === 'rescheduled');
                       return (
                         <tr key={item.id} className="hover:bg-secondary/30 transition-colors">
                           <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
@@ -710,6 +712,18 @@ export default function WeeklyFeedback() {
                                   title="Mark completed"
                                 >
                                   {busyId === item.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                                </Button>
+                              )}
+                              {canResetPending && (
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  onClick={() => resetToPending(item)}
+                                  disabled={busyId === item.id}
+                                  className="w-8 h-8 text-amber-600 hover:bg-amber-500/10"
+                                  title="Reset status to Pending"
+                                >
+                                  {busyId === item.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <RotateCcw className="w-4 h-4" />}
                                 </Button>
                               )}
                               {canManage && (
