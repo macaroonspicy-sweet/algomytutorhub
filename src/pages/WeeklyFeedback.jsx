@@ -31,7 +31,7 @@ import DeleteConfirmDialog from '@/components/ui/DeleteConfirmDialog';
 import Pagination from '@/components/ui/pagination';
 import { assignmentStatus, fmtDate, FEEDBACK_STATUS_META, weekBounds } from '@/lib/workflowUtils';
 
-const ITEMS_PER_PAGE = 10;
+const ITEMS_PER_PAGE = 6;
 
 const classKeyOf = (item) => item.class_name || item.class_code || item.student_name || '';
 
@@ -42,7 +42,6 @@ const isPastWeekDeadline = (item, nowMs = Date.now()) => {
   return !Number.isNaN(deadlineMs) && nowMs > deadlineMs;
 };
 
-// Menghasilkan opsi 12 bulan terakhir dalam format YYYY-MM
 const buildMonthOptions = () => {
   const options = [];
   const now = new Date();
@@ -76,13 +75,16 @@ export default function WeeklyFeedback() {
   const [classes, setClasses] = useState([]);
   const [tutors, setTutors] = useState([]);
   const [courses, setCourses] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
 
-  // Filter utama: default ke bulan berjalan agar tidak memuat semua data sekaligus
+  const canManage = hasPermission('weekly_feedback');
+  const isTutorOnly = currentUser?.role === 'Tutor';
+
+  // Untuk Admin/TL, default kosong ('') sampai user memilih Month / Tutor / Search
+  // Untuk Tutor, otomatis ke bulan berjalan agar langsung melihat tugasnya sendiri
   const monthOptions = useMemo(() => buildMonthOptions(), []);
-  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey);
+  const [selectedMonth, setSelectedMonth] = useState(() => (isTutorOnly ? getCurrentMonthKey() : ''));
   const [week, setWeek] = useState('all');
-  const [autoSelectLatestWeek, setAutoSelectLatestWeek] = useState(true);
 
   // Filter lanjutan
   const [search, setSearch] = useState('');
@@ -99,10 +101,7 @@ export default function WeeklyFeedback() {
   const [busyId, setBusyId] = useState('');
   const [templateLoading, setTemplateLoading] = useState(false);
 
-  const canManage = hasPermission('weekly_feedback');
-  const isTutorOnly = currentUser?.role === 'Tutor';
-
-  // Muat daftar tutor sekali saat mount
+  // Muat daftar tutor sekali saat mount (untuk non-Tutor)
   useEffect(() => {
     if (!currentUser?.id || isTutorOnly) return;
     supabase
@@ -115,8 +114,22 @@ export default function WeeklyFeedback() {
       });
   }, [currentUser?.id, isTutorOnly]);
 
-  const loadByMonth = async (monthKey, shouldAutoPickWeek = false) => {
+  // Cek apakah user sudah memilih kriteria untuk memunculkan daftar
+  const hasActiveSelection = useMemo(() => {
+    if (isTutorOnly) return true;
+    return Boolean(selectedMonth) || tutor !== 'all' || search.trim().length > 0;
+  }, [isTutorOnly, selectedMonth, tutor, search]);
+
+  const loadAssignments = async () => {
     if (!currentUser?.id) return;
+
+    if (!hasActiveSelection) {
+      setItems([]);
+      setClasses([]);
+      setCourses([]);
+      return;
+    }
+
     setLoading(true);
     try {
       let query = supabase
@@ -129,13 +142,15 @@ export default function WeeklyFeedback() {
 
       if (isTutorOnly) {
         query = query.eq('tutor_id', currentUser.id);
+      } else if (tutor !== 'all') {
+        query = query.eq('tutor_id', tutor);
       }
 
-      if (monthKey && monthKey !== 'all') {
-        const { start, end } = getMonthDateBounds(monthKey);
+      if (selectedMonth && selectedMonth !== 'all') {
+        const { start, end } = getMonthDateBounds(selectedMonth);
         query = query.gte('week_start_date', start).lte('week_start_date', end);
       } else {
-        query = query.limit(500);
+        query = query.limit(300);
       }
 
       const { data: fetchedAssignmentsRaw, error: assignErr } = await query;
@@ -146,7 +161,7 @@ export default function WeeklyFeedback() {
 
       const fetchedAssignments = fetchedAssignmentsRaw || [];
 
-      // Cek auto-complete hanya untuk assignment yang belum selesai di bulan terpilih
+      // Auto-complete hanya untuk assignment yang masih pending/overdue
       const pendingClassCodes = [
         ...new Set(
           fetchedAssignments
@@ -206,23 +221,11 @@ export default function WeeklyFeedback() {
       setClasses(uniqueClassesList);
       setCourses(uniqueCoursesList);
 
-      // Daftar periode week pada bulan yang dimuat
       const availableWeeks = [
         ...new Set(updatedAssignments.map((i) => i.week_start_date?.slice(0, 10)).filter(Boolean)),
-      ].sort().reverse();
-
-      if (shouldAutoPickWeek && availableWeeks.length > 0) {
-        // Pilih minggu berjalan jika ada di bulan ini, jika tidak pilih periode terbaru
-        const todayStr = new Date().toISOString().slice(0, 10);
-        const activePeriodItem = updatedAssignments.find((i) => {
-          const s = i.week_start_date?.slice(0, 10);
-          const e = i.week_end_date?.slice(0, 10);
-          return s && e && todayStr >= s && todayStr <= e;
-        });
-        setWeek(activePeriodItem ? activePeriodItem.week_start_date.slice(0, 10) : availableWeeks[0]);
-        setAutoSelectLatestWeek(false);
-      } else if (week !== 'all' && !availableWeeks.includes(week)) {
-        setWeek(availableWeeks[0] || 'all');
+      ];
+      if (week !== 'all' && !availableWeeks.includes(week)) {
+        setWeek('all');
       }
     } catch (err) {
       console.error('Error loading monthly feedback:', err);
@@ -233,12 +236,17 @@ export default function WeeklyFeedback() {
   };
 
   useEffect(() => {
-    if (currentUser?.id) {
-      loadByMonth(selectedMonth, autoSelectLatestWeek);
+    if (!currentUser?.id) return;
+    if (isTutorOnly && !selectedMonth) {
+      setSelectedMonth(getCurrentMonthKey());
+      return;
     }
-  }, [currentUser?.id, selectedMonth]);
+    const timer = setTimeout(() => {
+      loadAssignments();
+    }, search.trim() && !selectedMonth && tutor === 'all' ? 300 : 0);
+    return () => clearTimeout(timer);
+  }, [currentUser?.id, isTutorOnly, selectedMonth, tutor, search]);
 
-  // Daftar periode unik (start + end date) di bulan terpilih
   const periodOptions = useMemo(() => {
     const map = new Map();
     items.forEach((item) => {
@@ -343,7 +351,7 @@ export default function WeeklyFeedback() {
 
       if (error) throw error;
       toast.success(nextStatus === 'done_overdue' ? 'Marked as Done Overdue' : 'Marked as completed');
-      loadByMonth(selectedMonth, false);
+      loadAssignments();
     } catch (err) {
       toast.error('Could not update status', { description: err.message });
     } finally {
@@ -428,7 +436,7 @@ export default function WeeklyFeedback() {
     search,
   };
 
-  const anyFilter = search || week !== 'all' || classFilter !== 'all' || tutor !== 'all' || status !== 'all';
+  const anyFilter = search || (isTutorOnly ? false : Boolean(selectedMonth)) || week !== 'all' || classFilter !== 'all' || tutor !== 'all' || status !== 'all';
 
   return (
     <div className="space-y-6">
@@ -459,7 +467,7 @@ export default function WeeklyFeedback() {
         </div>
       </div>
 
-      {/* Filter Bar Rapi: Baris 1 (Month -> Week/Period -> Search), Baris 2 (Detail Filter) */}
+      {/* Filter Bar */}
       <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
         <div className="flex flex-col lg:flex-row gap-3">
           {/* Step 1: Pilih Bulan */}
@@ -471,10 +479,10 @@ export default function WeeklyFeedback() {
               setClassFilter('all');
             }}
           >
-            <SelectTrigger className="lg:w-48 border-primary/40 bg-primary/5 font-medium">
+            <SelectTrigger className="lg:w-52 border-primary/40 bg-primary/5 font-medium">
               <div className="flex items-center gap-2 truncate">
                 <Calendar className="w-4 h-4 text-primary shrink-0" />
-                <SelectValue placeholder="Select Month" />
+                <SelectValue placeholder="Select Month first..." />
               </div>
             </SelectTrigger>
             <SelectContent>
@@ -483,17 +491,17 @@ export default function WeeklyFeedback() {
                   {m.label}
                 </SelectItem>
               ))}
-              <SelectItem value="all">All Months (Latest 500)</SelectItem>
+              <SelectItem value="all">All Months (Latest 300)</SelectItem>
             </SelectContent>
           </Select>
 
           {/* Step 2: Pilih Week / Period */}
-          <Select value={week} onValueChange={setWeek}>
-            <SelectTrigger className="lg:w-64 border-primary/30 font-medium">
-              <SelectValue placeholder="Select Week / Period" />
+          <Select value={week} onValueChange={setWeek} disabled={!hasActiveSelection || periodOptions.length === 0}>
+            <SelectTrigger className="lg:w-64">
+              <SelectValue placeholder="All Weeks / Periods" />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Weeks in Month ({periodOptions.length})</SelectItem>
+              <SelectItem value="all">All Weeks ({periodOptions.length})</SelectItem>
               {periodOptions.map((p, idx) => (
                 <SelectItem key={p.start} value={p.start}>
                   Period {periodOptions.length - idx}: {fmtDate(p.start)} – {p.end ? fmtDate(p.end) : ''}
@@ -508,7 +516,7 @@ export default function WeeklyFeedback() {
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search class, course or tutor..."
+              placeholder="Search class, course, or tutor..."
               className="pl-9"
             />
           </div>
@@ -518,7 +526,7 @@ export default function WeeklyFeedback() {
           {!isTutorOnly && (
             <Select value={tutor} onValueChange={setTutor}>
               <SelectTrigger className="sm:w-52">
-                <SelectValue placeholder="All Tutors" />
+                <SelectValue placeholder="Select Tutor (Optional)" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">All Tutors</SelectItem>
@@ -531,7 +539,7 @@ export default function WeeklyFeedback() {
             </Select>
           )}
 
-          <Select value={classFilter} onValueChange={setClassFilter}>
+          <Select value={classFilter} onValueChange={setClassFilter} disabled={!hasActiveSelection}>
             <SelectTrigger className="sm:w-56">
               <SelectValue placeholder="All Classes" />
             </SelectTrigger>
@@ -545,7 +553,7 @@ export default function WeeklyFeedback() {
             </SelectContent>
           </Select>
 
-          <Select value={status} onValueChange={setStatus}>
+          <Select value={status} onValueChange={setStatus} disabled={!hasActiveSelection}>
             <SelectTrigger className="sm:w-44">
               <SelectValue placeholder="All Status" />
             </SelectTrigger>
@@ -560,168 +568,186 @@ export default function WeeklyFeedback() {
           </Select>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-muted-foreground">
-          <div className="flex items-center gap-2">
-            <Filter className="w-3 h-3" />
-            <span>
-              Showing <strong className="text-foreground">{filtered.length}</strong> of {items.length} assignments · Done: {statusPercentages.donePct}% · Reschedule: {statusPercentages.reschedulePct}% · Overdue: {statusPercentages.overduePct}%
-            </span>
-          </div>
-          {anyFilter && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                setSearch('');
-                setWeek('all');
-                setClassFilter('all');
-                setTutor('all');
-                setStatus('all');
-              }}
-              className="h-6 px-2"
-            >
-              Clear period & filters
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <WeeklyFeedbackStats items={filtered} />
-
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <div className="text-xs font-medium text-muted-foreground">Done Percentage</div>
-            <div className="text-2xl font-bold text-emerald-600 mt-1">{statusPercentages.donePct}%</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              {statusPercentages.doneCount} of {statusPercentages.total} assignments completed
+        {hasActiveSelection && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-muted-foreground">
+            <div className="flex items-center gap-2">
+              <Filter className="w-3 h-3" />
+              <span>
+                Showing <strong className="text-foreground">{filtered.length}</strong> of {items.length} assignments · Done: {statusPercentages.donePct}% · Reschedule: {statusPercentages.reschedulePct}% · Overdue: {statusPercentages.overduePct}%
+              </span>
             </div>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center">
-            <CheckCircle2 className="w-5 h-5" />
-          </div>
-        </div>
-
-        <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <div className="text-xs font-medium text-muted-foreground">Reschedule Percentage</div>
-            <div className="text-2xl font-bold text-amber-600 mt-1">{statusPercentages.reschedulePct}%</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              {statusPercentages.rescheduleCount} of {statusPercentages.total} assignments rescheduled
-            </div>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center">
-            <CalendarClock className="w-5 h-5" />
-          </div>
-        </div>
-
-        <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
-          <div>
-            <div className="text-xs font-medium text-muted-foreground">Overdue Percentage</div>
-            <div className="text-2xl font-bold text-rose-600 mt-1">{statusPercentages.overduePct}%</div>
-            <div className="text-[11px] text-muted-foreground mt-0.5">
-              {statusPercentages.overdueCount} of {statusPercentages.total} assignments overdue
-            </div>
-          </div>
-          <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-600 flex items-center justify-center">
-            <AlertTriangle className="w-5 h-5" />
-          </div>
-        </div>
-      </div>
-
-      <div className="bg-card border border-border rounded-2xl overflow-hidden">
-        {loading ? (
-          <div className="flex justify-center py-14"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
-        ) : paginated.length === 0 ? (
-          <div className="py-14 text-center">
-            <p className="text-muted-foreground text-sm">No monthly report assignments found for this month / period.</p>
-            {canManage && <p className="text-xs text-muted-foreground mt-1">Select another month/period or import an Excel file.</p>}
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-secondary/50">
-                <tr className="text-left text-xs text-muted-foreground">
-                  <th className="px-4 py-3 font-medium">Schedule Period</th>
-                  <th className="px-4 py-3 font-medium">Class</th>
-                  <th className="px-4 py-3 font-medium">Tutor</th>
-                  <th className="px-4 py-3 font-medium">Status</th>
-                  <th className="px-4 py-3 font-medium">Notes</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {paginated.map((item) => {
-                  const st = assignmentStatus(item);
-                  const meta = FEEDBACK_STATUS_META[st] || { label: st, className: 'bg-muted text-muted-foreground' };
-                  const isFinished = st === 'completed' || st === 'done_overdue';
-                  return (
-                    <tr key={item.id} className="hover:bg-secondary/30 transition-colors">
-                      <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
-                        {fmtDate(item.week_start_date)}<div className="text-[10px]">to {fmtDate(item.week_end_date)}</div>
-                      </td>
-                      <td className="px-4 py-3">
-                        <div className="font-medium text-foreground">{item.class_name || item.student_name || '—'}</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {[item.class_code, item.course_name].filter(Boolean).join(' · ') || '—'}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-foreground">{item.tutor_name}</td>
-                      <td className="px-4 py-3">
-                        <span className={`inline-flex px-2 py-0.5 rounded-full border text-[11px] font-medium ${meta.className}`}>{meta.label}</span>
-                        {(isFinished || st === 'rescheduled') && item.completed_by_name && (
-                          <div className="text-[10px] text-muted-foreground mt-1">by {item.completed_by_name}</div>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-muted-foreground max-w-[220px] truncate" title={item.notes || ''}>{item.notes || '—'}</td>
-                      <td className="px-4 py-3">
-                        <div className="flex justify-end gap-1">
-                          {!isFinished && (
-                            <Button
-                              size="icon"
-                              variant="ghost"
-                              onClick={() => markComplete(item)}
-                              disabled={busyId === item.id}
-                              className="w-8 h-8 text-chart-3 hover:bg-chart-3/10"
-                              title="Mark completed"
-                            >
-                              {busyId === item.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                            </Button>
-                          )}
-                          {canManage && (
-                            <>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                onClick={() => { setEditing(item); setFormOpen(true); }}
-                                className="w-8 h-8 text-muted-foreground hover:text-foreground"
-                                title="Edit"
-                              >
-                                <Pencil className="w-4 h-4" />
-                              </Button>
-                              <Button
-                                size="icon"
-                                variant="ghost"
-                                onClick={() => setDeleteTarget(item.id)}
-                                className="w-8 h-8 text-destructive hover:bg-destructive/10"
-                                title="Delete"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            {anyFilter && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setSearch('');
+                  if (!isTutorOnly) setSelectedMonth('');
+                  setWeek('all');
+                  setClassFilter('all');
+                  setTutor('all');
+                  setStatus('all');
+                }}
+                className="h-6 px-2"
+              >
+                Reset selection
+              </Button>
+            )}
           </div>
         )}
       </div>
 
-      {totalPages > 1 && <Pagination currentPage={page} totalPages={totalPages} onPageChange={setPage} />}
+      {/* Empty State sebelum Month / Tutor / Search dipilih */}
+      {!hasActiveSelection ? (
+        <div className="bg-card border border-dashed border-border rounded-2xl p-12 text-center space-y-2">
+          <div className="w-10 h-10 rounded-full bg-primary/10 text-primary flex items-center justify-center mx-auto">
+            <Calendar className="w-5 h-5" />
+          </div>
+          <div className="font-semibold text-foreground text-sm">No month or filter selected</div>
+          <p className="text-xs text-muted-foreground max-w-md mx-auto">
+            Select a <strong>Month</strong>, choose a <strong>Tutor</strong>, or type in the <strong>Search</strong> box above to view monthly feedback assignments.
+          </p>
+        </div>
+      ) : (
+        <>
+          <WeeklyFeedbackStats items={filtered} />
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-medium text-muted-foreground">Done Percentage</div>
+                <div className="text-2xl font-bold text-emerald-600 mt-1">{statusPercentages.donePct}%</div>
+                <div className="text-[11px] text-muted-foreground mt-0.5">
+                  {statusPercentages.doneCount} of {statusPercentages.total} assignments completed
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 flex items-center justify-center">
+                <CheckCircle2 className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-medium text-muted-foreground">Reschedule Percentage</div>
+                <div className="text-2xl font-bold text-amber-600 mt-1">{statusPercentages.reschedulePct}%</div>
+                <div className="text-[11px] text-muted-foreground mt-0.5">
+                  {statusPercentages.rescheduleCount} of {statusPercentages.total} assignments rescheduled
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-amber-500/10 text-amber-600 flex items-center justify-center">
+                <CalendarClock className="w-5 h-5" />
+              </div>
+            </div>
+
+            <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
+              <div>
+                <div className="text-xs font-medium text-muted-foreground">Overdue Percentage</div>
+                <div className="text-2xl font-bold text-rose-600 mt-1">{statusPercentages.overduePct}%</div>
+                <div className="text-[11px] text-muted-foreground mt-0.5">
+                  {statusPercentages.overdueCount} of {statusPercentages.total} assignments overdue
+                </div>
+              </div>
+              <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-600 flex items-center justify-center">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-card border border-border rounded-2xl overflow-hidden">
+            {loading ? (
+              <div className="flex justify-center py-14"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
+            ) : paginated.length === 0 ? (
+              <div className="py-14 text-center">
+                <p className="text-muted-foreground text-sm">No monthly report assignments found for this selection.</p>
+                {canManage && <p className="text-xs text-muted-foreground mt-1">Select another month/period or import an Excel file.</p>}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-secondary/50">
+                    <tr className="text-left text-xs text-muted-foreground">
+                      <th className="px-4 py-3 font-medium">Schedule Period</th>
+                      <th className="px-4 py-3 font-medium">Class</th>
+                      <th className="px-4 py-3 font-medium">Tutor</th>
+                      <th className="px-4 py-3 font-medium">Status</th>
+                      <th className="px-4 py-3 font-medium">Notes</th>
+                      <th className="px-4 py-3 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {paginated.map((item) => {
+                      const st = assignmentStatus(item);
+                      const meta = FEEDBACK_STATUS_META[st] || { label: st, className: 'bg-muted text-muted-foreground' };
+                      const isFinished = st === 'completed' || st === 'done_overdue';
+                      return (
+                        <tr key={item.id} className="hover:bg-secondary/30 transition-colors">
+                          <td className="px-4 py-3 text-muted-foreground whitespace-nowrap">
+                            {fmtDate(item.week_start_date)}<div className="text-[10px]">to {fmtDate(item.week_end_date)}</div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="font-medium text-foreground">{item.class_name || item.student_name || '—'}</div>
+                            <div className="text-[11px] text-muted-foreground">
+                              {[item.class_code, item.course_name].filter(Boolean).join(' · ') || '—'}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-foreground">{item.tutor_name}</td>
+                          <td className="px-4 py-3">
+                            <span className={`inline-flex px-2 py-0.5 rounded-full border text-[11px] font-medium ${meta.className}`}>{meta.label}</span>
+                            {(isFinished || st === 'rescheduled') && item.completed_by_name && (
+                              <div className="text-[10px] text-muted-foreground mt-1">by {item.completed_by_name}</div>
+                            )}
+                          </td>
+                          <td className="px-4 py-3 text-muted-foreground max-w-[220px] truncate" title={item.notes || ''}>{item.notes || '—'}</td>
+                          <td className="px-4 py-3">
+                            <div className="flex justify-end gap-1">
+                              {!isFinished && (
+                                <Button
+                                  size="icon"
+                                  variant="ghost"
+                                  onClick={() => markComplete(item)}
+                                  disabled={busyId === item.id}
+                                  className="w-8 h-8 text-chart-3 hover:bg-chart-3/10"
+                                  title="Mark completed"
+                                >
+                                  {busyId === item.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
+                                </Button>
+                              )}
+                              {canManage && (
+                                <>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    onClick={() => { setEditing(item); setFormOpen(true); }}
+                                    className="w-8 h-8 text-muted-foreground hover:text-foreground"
+                                    title="Edit"
+                                  >
+                                    <Pencil className="w-4 h-4" />
+                                  </Button>
+                                  <Button
+                                    size="icon"
+                                    variant="ghost"
+                                    onClick={() => setDeleteTarget(item.id)}
+                                    className="w-8 h-8 text-destructive hover:bg-destructive/10"
+                                    title="Delete"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </Button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {totalPages > 1 && <Pagination currentPage={page} totalPages={totalPages} onPageChange={setPage} />}
+        </>
+      )}
 
       <AssignmentFormDialog
         open={formOpen}
@@ -730,14 +756,14 @@ export default function WeeklyFeedback() {
         classes={classes}
         tutors={tutors}
         courses={courses}
-        onSaved={() => loadByMonth(selectedMonth, false)}
+        onSaved={loadAssignments}
       />
       <ImportWeeklyFeedbackDialog
         open={importOpen}
         onOpenChange={setImportOpen}
         tutors={tutors}
         existingAssignments={items}
-        onImported={() => loadByMonth(selectedMonth, false)}
+        onImported={loadAssignments}
       />
       <ExportDialog
         open={exportOpen}
