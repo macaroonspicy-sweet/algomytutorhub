@@ -61,38 +61,43 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
   const [courses, setCourses] = useState([]);
   const [modules, setModules] = useState([]);
   const [perfCategories, setPerfCategories] = useState([]);
-  const [allFeedbackRecords, setAllFeedbackRecords] = useState([]);
+  const [classHistoryRecords, setClassHistoryRecords] = useState([]);
 
   // Group progress & Smart Roster state
   const [sessionDoneCount, setSessionDoneCount] = useState(0);
   const [evaluatedNamesInSession, setEvaluatedNamesInSession] = useState([]);
 
   useEffect(() => {
+    if (!open) return;
     Promise.all([
-      db.entities.CustomUser.list(),
-      db.entities.CourseCategory.list(),
-      db.entities.ModuleCategory.list(),
-      db.entities.StudentPerformanceCategory.list(),
-      db.entities.FeedbackRecord.list(),
-    ]).then(([users, cats, mods, perfs, fbRecs]) => {
-      setTutors(users.filter(u => u.role === 'Tutor' || u.role === 'Team Leader'));
-      setCourses(cats.filter(c => c.is_active !== false));
-      setModules(mods);
-      setPerfCategories(perfs.filter(p => p.is_active !== false));
-      setAllFeedbackRecords(fbRecs || []);
+      supabase.from('CustomUser').select('id, full_name, role, photo_url, telegram_account, is_active').in('role', ['Tutor', 'Team Leader']),
+      supabase.from('CourseCategory').select('id, name, is_active'),
+      supabase.from('ModuleCategory').select('id, course_name, month, module_topic, key_result, new_skills'),
+      supabase.from('StudentPerformanceCategory').select('id, aspect_title, point_1_description, point_2_description, point_3_description, point_4_description, point_5_description, is_active, order_index').order('order_index', { ascending: true }),
+    ]).then(([usersRes, catsRes, modsRes, perfsRes]) => {
+      setTutors((usersRes.data || []).filter(u => u.is_active !== false));
+      setCourses((catsRes.data || []).filter(c => c.is_active !== false));
+      setModules(modsRes.data || []);
+      setPerfCategories((perfsRes.data || []).filter(p => p.is_active !== false));
     });
-  }, []);
-
-  // Refresh feedback records each time dialog opens so Smart Roster stays accurate
-  useEffect(() => {
-    if (open) {
-      db.entities.FeedbackRecord.list()
-        .then((recs) => setAllFeedbackRecords(recs || []))
-        .catch(() => {});
-    }
   }, [open]);
 
-  // Helper to match course name from processTask against master courses (instant fallback included)
+  // Tarik riwayat kelas HANYA untuk class_code yang sedang aktif (hemat egress)
+  useEffect(() => {
+    const code = (form.class_code || processTask?.class_code || processTask?.class_name || '').trim();
+    if (!open || !code) {
+      setClassHistoryRecords([]);
+      return;
+    }
+    supabase
+      .from('FeedbackRecord')
+      .select('student_name, class_code, month, task_id')
+      .ilike('class_code', code)
+      .limit(50)
+      .then(({ data }) => setClassHistoryRecords(data || []))
+      .catch(() => setClassHistoryRecords([]));
+  }, [open, form.class_code, processTask?.class_code, processTask?.class_name]);
+
   const resolveMatchedCourse = (rawCourseName, classCodeStr) => {
     const cleanRaw = (rawCourseName || '').trim();
     if (!courses.length) return cleanRaw;
@@ -108,7 +113,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
       return cleanRaw;
     }
 
-    // Fallback inference from class code abbreviations (e.g. VP, PS, PP, GD, WD, RB)
     const code = (classCodeStr || '').toUpperCase();
     if (/\bVP\b/.test(code)) return courses.find(c => c.name?.toLowerCase().includes('visual'))?.name || '';
     if (/\bPS\b/.test(code)) return courses.find(c => c.name?.toLowerCase().includes('python start'))?.name || '';
@@ -120,23 +124,19 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     return '';
   };
 
-  // Helper to resolve numeric Month (1, 2, 3...) from task metadata, lesson number, or class history
   const resolveMonthNumber = (task, classCodeStr) => {
     if (!task) return '';
 
-    // 1. Direct month field (supports number 1 or string "Month 1")
     if (task.month !== undefined && task.month !== null && String(task.month).trim() !== '') {
       const parsedMonth = parseInt(String(task.month).replace(/\D/g, ''), 10);
       if (!isNaN(parsedMonth) && parsedMonth > 0) return parsedMonth;
     }
 
-    // 2. Direct lesson_number column (Lesson 4 -> Month 1, Lesson 8 -> Month 2, etc.)
     const directLesson = Number(task.lesson_number);
     if (!isNaN(directLesson) && directLesson > 0) {
       return Math.ceil(directLesson / 4);
     }
 
-    // 3. Scan notes or class_name for "Lesson X"
     const textToScan = `${task.notes || ''} ${task.class_name || ''}`;
     const match = textToScan.match(/lesson\s*#?\s*(\d+)/i);
     if (match) {
@@ -146,11 +146,10 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
       }
     }
 
-    // 4. Fallback: count distinct past evaluated months for this class_code
     const code = (classCodeStr || '').toLowerCase().trim();
-    if (code && allFeedbackRecords.length > 0) {
+    if (code && classHistoryRecords.length > 0) {
       const pastMonths = new Set(
-        allFeedbackRecords
+        classHistoryRecords
           .filter(r => (r.class_code || '').toLowerCase().trim() === code && Number(r.month) > 0)
           .map(r => Number(r.month))
       );
@@ -209,7 +208,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
       setSessionDoneCount(Number(processTask.completed_count) || 0);
       setEvaluatedNamesInSession([]);
     } else {
-      // Standard "+ Add Feedback" mode
       setForm({
         ...EMPTY_FORM,
         tutor_id: currentUser?.id || '',
@@ -241,7 +239,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     if (t) setForm(f => ({ ...f, tutor_id: id, tutor_name: t.full_name, tutor_photo: t.photo_url || '', tutor_telegram: t.telegram_account || '' }));
   };
 
-  // Course options include current selected course immediately so dropdown renders with zero lag
   const displayedCourses = useMemo(() => {
     const list = [...courses];
     if (
@@ -253,12 +250,10 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     return list;
   }, [courses, form.course_category_id]);
 
-  // Filtered modules based on selected course
   const courseModules = modules.filter(
     m => m.course_name?.toLowerCase().trim() === (form.course_category_id || '').toLowerCase().trim()
   );
 
-  // Available months include resolved form.month immediately so Month renders with zero lag
   const availableMonths = useMemo(() => {
     const monthSet = new Set(courseModules.map(m => Number(m.month)).filter(Boolean));
     if (form.month && Number(form.month) > 0) {
@@ -282,12 +277,11 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     }));
   };
 
-  // Smart Roster: historical students in this class_code + evaluation status for this task
   const smartRoster = useMemo(() => {
     const code = (form.class_code || '').toLowerCase().trim();
     if (!code) return [];
 
-    const matchingRecords = allFeedbackRecords.filter(
+    const matchingRecords = classHistoryRecords.filter(
       r => (r.class_code || '').toLowerCase().trim() === code && r.student_name?.trim()
     );
 
@@ -306,7 +300,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
       }
     });
 
-    // Also include any student just saved in this session even if not in history yet
     evaluatedNamesInSession.forEach((key) => {
       if (!uniqueMap.has(key)) {
         uniqueMap.set(key, {
@@ -317,7 +310,7 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     });
 
     return Array.from(uniqueMap.values());
-  }, [allFeedbackRecords, form.class_code, processTask?.id, evaluatedNamesInSession]);
+  }, [classHistoryRecords, form.class_code, processTask?.id, evaluatedNamesInSession]);
 
   const courseSelected = !!form.course_category_id;
 
@@ -373,40 +366,21 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
 
     try {
       if (editing) {
-        await db.entities.FeedbackRecord.update(editing.id, saveForm);
+        const { error } = await supabase.from('FeedbackRecord').update(saveForm).eq('id', editing.id);
+        if (error) throw error;
         setSaving(false);
         onSaved();
         return;
       }
 
-      const created = await db.entities.FeedbackRecord.create(saveForm);
+      const { error } = await supabase.from('FeedbackRecord').insert([{
+        ...saveForm,
+        created_date: new Date().toISOString(),
+        updated_date: new Date().toISOString(),
+      }]);
+      if (error) throw error;
 
-      // Send notifications
-      if (currentUser?.role === 'Tutor' || currentUser?.role === 'Team Leader') {
-        const admins = await db.entities.CustomUser.filter({ is_active: true });
-        const adminUsers = admins.filter(u => ['Head of Retention', 'Head of Tutor', 'QC Team', 'Feedback Team'].includes(u.role));
-        await Promise.all(adminUsers.map(admin =>
-          db.entities.Notification.create({
-            recipient_id: admin.id,
-            type: 'feedback_created',
-            title: 'New Student Feedback',
-            message: `${currentUser.full_name} submitted feedback for student "${saveForm.student_name}" (${saveForm.course_name || 'N/A'}, Month ${saveForm.month || '?'}).`,
-            reference_id: created?.id || '',
-            is_read: false,
-          })
-        ));
-      } else if (saveForm.tutor_id) {
-        await db.entities.Notification.create({
-          recipient_id: saveForm.tutor_id,
-          type: 'feedback_created',
-          title: 'New Student Feedback',
-          message: `${currentUser?.full_name || 'Admin'} recorded feedback for your student "${saveForm.student_name}" (${saveForm.course_name || 'N/A'}, Month ${saveForm.month || '?'}).`,
-          reference_id: created?.id || '',
-          is_read: false,
-        });
-      }
-
-      // If launched from Process button, update WeeklyFeedbackAssignment progress (x/n)
+      // Update WeeklyFeedbackAssignment progress (x/n)
       if (processTask) {
         const newDoneCount = Math.min(sessionDoneCount + 1, totalTargetStudents);
         const isAllDone = newDoneCount >= totalTargetStudents;
@@ -440,9 +414,8 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
         if (keepOpenForNext && !isAllDone) {
           setSessionDoneCount(newDoneCount);
           setEvaluatedNamesInSession((prev) => [...new Set([...prev, studentName.toLowerCase()])]);
-          setAllFeedbackRecords((prev) => [saveForm, ...prev]);
+          setClassHistoryRecords((prev) => [saveForm, ...prev]);
 
-          // Reset only student-specific fields, keep class/course/month/module info
           setForm((prev) => ({
             ...prev,
             student_name: '',
@@ -471,7 +444,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
     }
   };
 
-  // Custom submit button click handler for mobile / touch screen devices
   const handleSubmitClick = (e, keepOpenForNext = false) => {
     e.preventDefault();
     if (!requiredComplete) {
@@ -494,7 +466,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
           </DialogTitle>
         </DialogHeader>
 
-        {/* Process Task Banner (shown when launched via Process button) */}
         {processTask && (
           <div className="bg-primary/10 border border-primary/25 rounded-xl p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="space-y-0.5">
@@ -522,8 +493,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
         )}
 
         <div className="space-y-4 pt-2">
-
-          {/* Record Date */}
           <Field label="Record Date">
             <Input
               type="date"
@@ -533,7 +502,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             />
           </Field>
 
-          {/* Student Name + Smart Roster Quick Picker */}
           <Field label="Student Name *">
             <Input 
               value={form.student_name} 
@@ -573,7 +541,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             )}
           </Field>
 
-          {/* Course Name */}
           <Field label="Course Name *">
             <Select value={form.course_category_id} onValueChange={handleCourseChange}>
               <SelectTrigger className="bg-muted border-border"><SelectValue placeholder="Select course..." /></SelectTrigger>
@@ -583,7 +550,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             </Select>
           </Field>
 
-          {/* Month */}
           <Field label="Month *">
             <Select value={form.month ? String(form.month) : ''} onValueChange={v => handleMonthChange(Number(v))} disabled={!courseSelected}>
               <SelectTrigger className="bg-muted border-border disabled:opacity-50"><SelectValue placeholder={courseSelected ? 'Select month...' : 'Select course first'} /></SelectTrigger>
@@ -593,7 +559,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             </Select>
           </Field>
 
-          {/* Class Code */}
           <Field label="Class Code *">
             <Input 
               value={form.class_code} 
@@ -603,7 +568,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             />
           </Field>
 
-          {/* Tutor Name (Auto-filled & Locked for Tutor/Team Leader Roles) */}
           <Field label="Tutor Name *">
             {isTutorRole ? (
               <Input
@@ -621,12 +585,10 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             )}
           </Field>
 
-          {/* Point */}
           <Field label="Point (0 – 5) *">
             <StarPointInput value={form.point} onChange={v => set('point', v)} />
           </Field>
 
-          {/* Project Link (Required) */}
           <Field label="Project (Link) *">
             <Input
               value={form.project_link}
@@ -637,7 +599,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             />
           </Field>
 
-          {/* Module Topic */}
           <Field label="Module Topic">
             {!courseSelected ? (
               <div className="bg-muted border border-border rounded-lg px-3 py-2 text-sm text-muted-foreground opacity-50">Select course first</div>
@@ -660,7 +621,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             )}
           </Field>
 
-          {/* Key Result */}
           <Field label="Key Result">
             {!courseSelected ? (
               <div className="bg-muted border border-border rounded-lg px-3 py-2 text-sm text-muted-foreground opacity-50">Select course first</div>
@@ -679,7 +639,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             )}
           </Field>
 
-          {/* New Skills */}
           <Field label="Abilities / Skills Acquired">
             {!courseSelected ? (
               <div className="bg-muted border border-border rounded-lg px-3 py-2 text-sm text-muted-foreground opacity-50">Select course first</div>
@@ -698,7 +657,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             )}
           </Field>
 
-          {/* Presence */}
           <PerformancePointPicker
             label="Presence *"
             aspect={perfCategories.find(p => p.aspect_title?.toLowerCase().includes('presence'))}
@@ -706,7 +664,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             onChange={v => set('presence', v)}
           />
 
-          {/* Involvement and Difficulty */}
           <PerformancePointPicker
             label="Involvement and Difficulty *"
             aspect={perfCategories.find(p => p.aspect_title?.toLowerCase().includes('involvement'))}
@@ -714,7 +671,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             onChange={v => set('involvement_difficulty', v)}
           />
 
-          {/* Task Completion */}
           <PerformancePointPicker
             label="Task Completion *"
             aspect={perfCategories.find(p => p.aspect_title?.toLowerCase().includes('task'))}
@@ -722,7 +678,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             onChange={v => set('task_completion', v)}
           />
 
-          {/* Tutor's Note */}
           <Field label="Tutor's Note">
             <textarea
               value={form.tutor_note || ''}
@@ -748,7 +703,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
             </div>
           </Field>
 
-          {/* Section Action / Submit Button */}
           <div className="flex flex-col items-end gap-2 pt-2 pb-4">
             {!requiredComplete && (
               <p className="text-xs text-amber-600 text-right font-medium">
@@ -765,7 +719,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
                 Cancel
               </Button>
 
-              {/* Show "Save & Next Student" if processing a Group class with remaining students */}
               {processTask && !editing && remainingStudentsAfterThis > 0 && (
                 <Button
                   type="button"
@@ -801,7 +754,6 @@ export default function FeedbackFormDialog({ open, onOpenChange, editing, proces
               </Button>
             </div>
           </div>
-
         </div>
       </DialogContent>
     </Dialog>

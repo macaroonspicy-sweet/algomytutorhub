@@ -1,7 +1,5 @@
-const db = globalThis.__B44_DB__ || { auth:{ isAuthenticated: async()=>false, me: async()=>null }, entities:new Proxy({}, { get:()=>({ filter:async()=>[], get:async()=>null, create:async()=>({}), update:async()=>({}), delete:async()=>({}) }) }), integrations:{ Core:{ UploadFile:async()=>({ file_url:'' }) } } };
-
 import React, { useState, useEffect } from 'react';
-
+import { supabase } from '@/lib/supabaseClient';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
@@ -44,15 +42,16 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    db.entities.QCEvaluationAspect.list('order_index').then((data) => {
-      const sortedAspects = [...(data || [])].sort((a, b) => {
-        const orderA = a.order_index !== undefined ? a.order_index : (a.order || 0);
-        const orderB = b.order_index !== undefined ? b.order_index : (b.order || 0);
-        return orderA - orderB;
+    if (!open) return;
+    supabase
+      .from('QCEvaluationAspect')
+      .select('id, aspect_name, weight_percentage, score_1_description, score_2_description, score_3_description, score_4_description, score_5_description, order_index')
+      .order('order_index', { ascending: true })
+      .then(({ data }) => {
+        const sortedAspects = [...(data || [])].sort((a, b) => (a.order_index || 0) - (b.order_index || 0));
+        setAspects(sortedAspects);
       });
-      setAspects(sortedAspects);
-    });
-  }, []);
+  }, [open]);
 
   useEffect(() => {
     if (open) {
@@ -109,28 +108,26 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
     const grade = getGrade(score);
     const autoNotes = generateAutoNotes();
     setSaving(true);
-    const data = { ...form, evaluation_score: score, final_grade: grade, auto_generated_notes: autoNotes };
-    if (editing) {
-      await db.entities.QCRecord.update(editing.id, data);
-      toast({ title: 'QC record updated', description: `Evaluation for ${data.tutor_name} has been updated.` });
-    } else {
-      const created = await db.entities.QCRecord.create(data);
-      if (data.tutor_id) {
-        const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
-        await db.entities.Notification.create({
-          recipient_id: data.tutor_id,
-          type: 'qc_created',
-          title: 'New QC Evaluation',
-          message: `Your QC evaluation for Period ${data.period} — ${MONTHS[(data.period_month||1)-1]} ${data.period_year} has been submitted. Score: ${Math.round(score)}/100 (${grade}).`,
-          reference_id: created?.id || '',
-          is_read: false,
-        });
+    const nowIso = new Date().toISOString();
+    const data = { ...form, evaluation_score: score, final_grade: grade, auto_generated_notes: autoNotes, updated_date: nowIso };
+
+    try {
+      if (editing) {
+        const { error } = await supabase.from('QCRecord').update(data).eq('id', editing.id);
+        if (error) throw error;
+        toast({ title: 'QC record updated', description: `Evaluation for ${data.tutor_name} has been updated.` });
+      } else {
+        const { error } = await supabase.from('QCRecord').insert([{ ...data, created_date: nowIso }]);
+        if (error) throw error;
+        toast({ title: 'QC record created', description: `Evaluation for ${data.tutor_name} has been saved.` });
       }
-      toast({ title: 'QC record created', description: `Evaluation for ${data.tutor_name} has been saved.` });
+      onOpenChange(false);
+      onSaved();
+    } catch (err) {
+      toast({ title: 'Failed to save QC record', description: err.message, variant: 'destructive' });
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
-    onOpenChange(false);
-    onSaved();
   };
 
   const score = calcScore();
@@ -148,7 +145,6 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
           <DialogTitle>{editing ? 'Edit QC Evaluation' : 'New QC Evaluation'}</DialogTitle>
         </DialogHeader>
         <div className="space-y-5 pt-2">
-          {/* Header fields */}
           <div className="grid grid-cols-2 gap-4">
             <div className="space-y-1.5 col-span-2">
               <Label>Record Date</Label>
@@ -209,7 +205,6 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
             </div>
           </div>
 
-          {/* Live Score */}
           <div className={`flex items-center justify-between p-4 rounded-xl border ${gradeStyle.bg} ${gradeStyle.border}`}>
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Calculator className="w-4 h-4" />
@@ -226,7 +221,6 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
             </div>
           </div>
 
-          {/* Aspects */}
           {aspects.length === 0 ? (
             <div className="text-center py-8 text-muted-foreground text-sm bg-muted/30 rounded-xl">
               No evaluation aspects found. Add them in the <strong>QC Evaluation Aspects</strong> page.
@@ -270,7 +264,6 @@ export function QCEvalFormDialog({ open, onOpenChange, editing, admins, tutors, 
             </div>
           )}
 
-          {/* Notes */}
           <div className="space-y-1.5">
             <Label>Additional Notes (optional)</Label>
             <textarea
