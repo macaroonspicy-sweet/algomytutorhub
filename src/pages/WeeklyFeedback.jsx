@@ -19,6 +19,7 @@ import {
   CheckCircle2,
   CalendarClock,
   AlertTriangle,
+  Calendar,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -30,7 +31,7 @@ import DeleteConfirmDialog from '@/components/ui/DeleteConfirmDialog';
 import Pagination from '@/components/ui/pagination';
 import { assignmentStatus, fmtDate, FEEDBACK_STATUS_META, weekBounds } from '@/lib/workflowUtils';
 
-const ITEMS_PER_PAGE = 12;
+const ITEMS_PER_PAGE = 10;
 
 const classKeyOf = (item) => item.class_name || item.class_code || item.student_name || '';
 
@@ -41,6 +42,34 @@ const isPastWeekDeadline = (item, nowMs = Date.now()) => {
   return !Number.isNaN(deadlineMs) && nowMs > deadlineMs;
 };
 
+// Menghasilkan opsi 12 bulan terakhir dalam format YYYY-MM
+const buildMonthOptions = () => {
+  const options = [];
+  const now = new Date();
+  for (let i = 0; i < 12; i++) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+    const value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+    const label = d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    options.push({ value, label });
+  }
+  return options;
+};
+
+const getCurrentMonthKey = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
+const getMonthDateBounds = (monthKey) => {
+  const [yearStr, monthStr] = monthKey.split('-');
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const start = `${year}-${String(month).padStart(2, '0')}-01`;
+  const lastDay = new Date(year, month, 0).getDate();
+  const end = `${year}-${String(month).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  return { start, end };
+};
+
 export default function WeeklyFeedback() {
   const { currentUser, hasPermission } = useAppAuth();
   const [items, setItems] = useState([]);
@@ -48,12 +77,20 @@ export default function WeeklyFeedback() {
   const [tutors, setTutors] = useState([]);
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
+
+  // Filter utama: default ke bulan berjalan agar tidak memuat semua data sekaligus
+  const monthOptions = useMemo(() => buildMonthOptions(), []);
+  const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthKey);
   const [week, setWeek] = useState('all');
+  const [autoSelectLatestWeek, setAutoSelectLatestWeek] = useState(true);
+
+  // Filter lanjutan
+  const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
   const [tutor, setTutor] = useState('all');
   const [status, setStatus] = useState('all');
   const [page, setPage] = useState(1);
+
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -63,39 +100,77 @@ export default function WeeklyFeedback() {
   const [templateLoading, setTemplateLoading] = useState(false);
 
   const canManage = hasPermission('weekly_feedback');
+  const isTutorOnly = currentUser?.role === 'Tutor';
 
-  const loadAll = async () => {
+  // Muat daftar tutor sekali saat mount
+  useEffect(() => {
+    if (!currentUser?.id || isTutorOnly) return;
+    supabase
+      .from('CustomUser')
+      .select('id, full_name, role, is_active')
+      .in('role', ['Tutor', 'Team Leader'])
+      .order('full_name', { ascending: true })
+      .then(({ data }) => {
+        if (data) setTutors(data.filter((u) => u.is_active !== false));
+      });
+  }, [currentUser?.id, isTutorOnly]);
+
+  const loadByMonth = async (monthKey, shouldAutoPickWeek = false) => {
+    if (!currentUser?.id) return;
     setLoading(true);
     try {
-      const { data: assignmentsData, error: assignErr } = await supabase
+      let query = supabase
         .from('WeeklyFeedbackAssignment')
-        .select('*')
+        .select(
+          'id, week_start_date, week_end_date, class_name, class_code, student_name, course_name, tutor_id, tutor_name, student_count, status, is_done, notes, completed_by_name, completed_at, completed_date, created_date'
+        )
+        .order('week_start_date', { ascending: false })
         .order('created_date', { ascending: false });
+
+      if (isTutorOnly) {
+        query = query.eq('tutor_id', currentUser.id);
+      }
+
+      if (monthKey && monthKey !== 'all') {
+        const { start, end } = getMonthDateBounds(monthKey);
+        query = query.gte('week_start_date', start).lte('week_start_date', end);
+      } else {
+        query = query.limit(500);
+      }
+
+      const { data: fetchedAssignmentsRaw, error: assignErr } = await query;
 
       if (assignErr) {
         console.warn('WeeklyFeedbackAssignment fetch warning:', assignErr.message);
       }
 
-      const { data: userData } = await supabase
-        .from('CustomUser')
-        .select('*');
+      const fetchedAssignments = fetchedAssignmentsRaw || [];
 
-      const { data: recordsData } = await supabase
-        .from('FeedbackRecord')
-        .select('class_code, class_name, week_start_date');
+      // Cek auto-complete hanya untuk assignment yang belum selesai di bulan terpilih
+      const pendingClassCodes = [
+        ...new Set(
+          fetchedAssignments
+            .filter((a) => !['completed', 'done_overdue', 'rescheduled'].includes(String(a.status || '').toLowerCase()))
+            .map((a) => a.class_code || a.class_name)
+            .filter(Boolean)
+        ),
+      ];
 
-      const fetchedAssignments = assignmentsData || [];
-      const fetchedUsers = userData || [];
-      const fetchedRecords = recordsData || [];
+      let fetchedRecords = [];
+      if (pendingClassCodes.length > 0) {
+        const { data: recordsData } = await supabase
+          .from('FeedbackRecord')
+          .select('class_code, created_date')
+          .in('class_code', pendingClassCodes);
+        fetchedRecords = recordsData || [];
+      }
 
       const updatedAssignments = fetchedAssignments.map((assignment) => {
         const currentSt = String(assignment.status || '').toLowerCase();
         if (['completed', 'done_overdue', 'rescheduled'].includes(currentSt)) return assignment;
 
-        const filledCount = fetchedRecords.filter(
-          (r) => r.class_name === assignment.class_name || r.class_code === assignment.class_code
-        ).length;
-
+        const targetCode = assignment.class_code || assignment.class_name;
+        const filledCount = fetchedRecords.filter((r) => r.class_code && r.class_code === targetCode).length;
         const targetCount = assignment.student_count || 1;
 
         if (filledCount >= targetCount && filledCount > 0) {
@@ -128,10 +203,27 @@ export default function WeeklyFeedback() {
 
       const uniqueClassesList = [...new Set(updatedAssignments.map(classKeyOf).filter(Boolean))];
       const uniqueCoursesList = [...new Set(updatedAssignments.map((i) => i.course_name).filter(Boolean))];
-
       setClasses(uniqueClassesList);
       setCourses(uniqueCoursesList);
-      setTutors(fetchedUsers.filter((u) => ['Tutor', 'Team Leader'].includes(u.role) && u.is_active !== false));
+
+      // Daftar periode week pada bulan yang dimuat
+      const availableWeeks = [
+        ...new Set(updatedAssignments.map((i) => i.week_start_date?.slice(0, 10)).filter(Boolean)),
+      ].sort().reverse();
+
+      if (shouldAutoPickWeek && availableWeeks.length > 0) {
+        // Pilih minggu berjalan jika ada di bulan ini, jika tidak pilih periode terbaru
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const activePeriodItem = updatedAssignments.find((i) => {
+          const s = i.week_start_date?.slice(0, 10);
+          const e = i.week_end_date?.slice(0, 10);
+          return s && e && todayStr >= s && todayStr <= e;
+        });
+        setWeek(activePeriodItem ? activePeriodItem.week_start_date.slice(0, 10) : availableWeeks[0]);
+        setAutoSelectLatestWeek(false);
+      } else if (week !== 'all' && !availableWeeks.includes(week)) {
+        setWeek(availableWeeks[0] || 'all');
+      }
     } catch (err) {
       console.error('Error loading monthly feedback:', err);
       toast.error('Could not load monthly student feedback', { description: err.message });
@@ -141,24 +233,43 @@ export default function WeeklyFeedback() {
   };
 
   useEffect(() => {
-    if (currentUser?.id) loadAll();
-  }, [currentUser?.id]);
-
-  const weeks = [...new Set(items.map((i) => i.week_start_date?.slice(0, 10)).filter(Boolean))].sort().reverse();
-  const usedClasses = [...new Set(items.map(classKeyOf).filter(Boolean))].sort();
-
-  const filtered = items.filter((item) => {
-    if (week !== 'all' && item.week_start_date?.slice(0, 10) !== week) return false;
-    if (classFilter !== 'all' && classKeyOf(item) !== classFilter) return false;
-    if (tutor !== 'all' && item.tutor_id !== tutor) return false;
-    if (status !== 'all' && assignmentStatus(item) !== status) return false;
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      const haystack = `${item.class_name || ''} ${item.class_code || ''} ${item.course_name || ''} ${item.tutor_name || ''}`.toLowerCase();
-      if (!haystack.includes(q)) return false;
+    if (currentUser?.id) {
+      loadByMonth(selectedMonth, autoSelectLatestWeek);
     }
-    return true;
-  });
+  }, [currentUser?.id, selectedMonth]);
+
+  // Daftar periode unik (start + end date) di bulan terpilih
+  const periodOptions = useMemo(() => {
+    const map = new Map();
+    items.forEach((item) => {
+      const start = item.week_start_date?.slice(0, 10);
+      if (!start) return;
+      if (!map.has(start)) {
+        map.set(start, {
+          start,
+          end: item.week_end_date?.slice(0, 10) || '',
+        });
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => b.start.localeCompare(a.start));
+  }, [items]);
+
+  const usedClasses = useMemo(() => [...new Set(items.map(classKeyOf).filter(Boolean))].sort(), [items]);
+
+  const filtered = useMemo(() => {
+    return items.filter((item) => {
+      if (week !== 'all' && item.week_start_date?.slice(0, 10) !== week) return false;
+      if (classFilter !== 'all' && classKeyOf(item) !== classFilter) return false;
+      if (!isTutorOnly && tutor !== 'all' && item.tutor_id !== tutor) return false;
+      if (status !== 'all' && assignmentStatus(item) !== status) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        const haystack = `${item.class_name || ''} ${item.class_code || ''} ${item.course_name || ''} ${item.tutor_name || ''}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [items, week, classFilter, tutor, status, search, isTutorOnly]);
 
   const statusPercentages = useMemo(() => {
     const total = filtered.length;
@@ -202,7 +313,7 @@ export default function WeeklyFeedback() {
 
   useEffect(() => {
     setPage(1);
-  }, [search, week, classFilter, tutor, status]);
+  }, [search, selectedMonth, week, classFilter, tutor, status]);
 
   const totalPages = Math.ceil(filtered.length / ITEMS_PER_PAGE) || 1;
   const paginated = filtered.slice((page - 1) * ITEMS_PER_PAGE, page * ITEMS_PER_PAGE);
@@ -232,7 +343,7 @@ export default function WeeklyFeedback() {
 
       if (error) throw error;
       toast.success(nextStatus === 'done_overdue' ? 'Marked as Done Overdue' : 'Marked as completed');
-      loadAll();
+      loadByMonth(selectedMonth, false);
     } catch (err) {
       toast.error('Could not update status', { description: err.message });
     } finally {
@@ -247,7 +358,7 @@ export default function WeeklyFeedback() {
         .from('WeeklyFeedbackAssignment')
         .delete()
         .eq('id', deleteTarget)
-        .select();
+        .select('id');
 
       if (error) throw error;
 
@@ -276,8 +387,8 @@ export default function WeeklyFeedback() {
           'Tutor Name': currentUser?.full_name || 'Putri Nadia Ayu',
           'Tutor ID': currentUser?.id || 'tutor_01',
           'Student Count': 1,
-          'Week Start': '2026-11-09',
-          'Week End': '2026-11-15',
+          'Week Start': '2026-12-08',
+          'Week End': '2026-12-14',
           Status: 'Pending',
           Notes: 'Lesson 4 Monthly Report',
         },
@@ -312,7 +423,7 @@ export default function WeeklyFeedback() {
   const currentWeek = weekBounds();
   const exportFilters = {
     week,
-    tutor_id: tutor,
+    tutor_id: isTutorOnly ? currentUser?.id : tutor,
     status,
     search,
   };
@@ -348,9 +459,135 @@ export default function WeeklyFeedback() {
         </div>
       </div>
 
+      {/* Filter Bar Rapi: Baris 1 (Month -> Week/Period -> Search), Baris 2 (Detail Filter) */}
+      <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row gap-3">
+          {/* Step 1: Pilih Bulan */}
+          <Select
+            value={selectedMonth}
+            onValueChange={(val) => {
+              setSelectedMonth(val);
+              setWeek('all');
+              setClassFilter('all');
+            }}
+          >
+            <SelectTrigger className="lg:w-48 border-primary/40 bg-primary/5 font-medium">
+              <div className="flex items-center gap-2 truncate">
+                <Calendar className="w-4 h-4 text-primary shrink-0" />
+                <SelectValue placeholder="Select Month" />
+              </div>
+            </SelectTrigger>
+            <SelectContent>
+              {monthOptions.map((m) => (
+                <SelectItem key={m.value} value={m.value}>
+                  {m.label}
+                </SelectItem>
+              ))}
+              <SelectItem value="all">All Months (Latest 500)</SelectItem>
+            </SelectContent>
+          </Select>
+
+          {/* Step 2: Pilih Week / Period */}
+          <Select value={week} onValueChange={setWeek}>
+            <SelectTrigger className="lg:w-64 border-primary/30 font-medium">
+              <SelectValue placeholder="Select Week / Period" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Weeks in Month ({periodOptions.length})</SelectItem>
+              {periodOptions.map((p, idx) => (
+                <SelectItem key={p.start} value={p.start}>
+                  Period {periodOptions.length - idx}: {fmtDate(p.start)} – {p.end ? fmtDate(p.end) : ''}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          {/* Search */}
+          <div className="relative flex-1">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search class, course or tutor..."
+              className="pl-9"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-col sm:flex-row gap-3">
+          {!isTutorOnly && (
+            <Select value={tutor} onValueChange={setTutor}>
+              <SelectTrigger className="sm:w-52">
+                <SelectValue placeholder="All Tutors" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Tutors</SelectItem>
+                {tutors.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    {t.full_name || t.name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+
+          <Select value={classFilter} onValueChange={setClassFilter}>
+            <SelectTrigger className="sm:w-56">
+              <SelectValue placeholder="All Classes" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Classes</SelectItem>
+              {usedClasses.map((c) => (
+                <SelectItem key={c} value={c}>
+                  {c}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          <Select value={status} onValueChange={setStatus}>
+            <SelectTrigger className="sm:w-44">
+              <SelectValue placeholder="All Status" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Status</SelectItem>
+              <SelectItem value="pending">Pending</SelectItem>
+              <SelectItem value="completed">Completed</SelectItem>
+              <SelectItem value="done_overdue">Done Overdue</SelectItem>
+              <SelectItem value="rescheduled">Rescheduled</SelectItem>
+              <SelectItem value="overdue">Overdue</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs text-muted-foreground">
+          <div className="flex items-center gap-2">
+            <Filter className="w-3 h-3" />
+            <span>
+              Showing <strong className="text-foreground">{filtered.length}</strong> of {items.length} assignments · Done: {statusPercentages.donePct}% · Reschedule: {statusPercentages.reschedulePct}% · Overdue: {statusPercentages.overduePct}%
+            </span>
+          </div>
+          {anyFilter && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setSearch('');
+                setWeek('all');
+                setClassFilter('all');
+                setTutor('all');
+                setStatus('all');
+              }}
+              className="h-6 px-2"
+            >
+              Clear period & filters
+            </Button>
+          )}
+        </div>
+      </div>
+
       <WeeklyFeedbackStats items={filtered} />
 
-      {/* Persentase Done, Reschedule, dan Overdue */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <div className="bg-card border border-border rounded-2xl p-4 flex items-center justify-between">
           <div>
@@ -392,63 +629,13 @@ export default function WeeklyFeedback() {
         </div>
       </div>
 
-      <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
-        <div className="flex flex-col lg:flex-row gap-3">
-          <div className="relative flex-1">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground" />
-            <Input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search class, course or tutor..." className="pl-9" />
-          </div>
-          <Select value={week} onValueChange={setWeek}>
-            <SelectTrigger className="lg:w-48"><SelectValue placeholder="Schedule Week" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All weeks</SelectItem>
-              {weeks.map((w) => <SelectItem key={w} value={w}>Week of {fmtDate(w)}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <Select value={classFilter} onValueChange={setClassFilter}>
-            <SelectTrigger className="lg:w-48"><SelectValue placeholder="Class" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All classes</SelectItem>
-              {usedClasses.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <Select value={tutor} onValueChange={setTutor}>
-            <SelectTrigger className="lg:w-44"><SelectValue placeholder="Tutor" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All tutors</SelectItem>
-              {tutors.map((t) => <SelectItem key={t.id} value={t.id}>{t.full_name || t.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-          <Select value={status} onValueChange={setStatus}>
-            <SelectTrigger className="lg:w-40"><SelectValue placeholder="Status" /></SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All status</SelectItem>
-              <SelectItem value="pending">Pending</SelectItem>
-              <SelectItem value="completed">Completed</SelectItem>
-              <SelectItem value="done_overdue">Done Overdue</SelectItem>
-              <SelectItem value="rescheduled">Rescheduled</SelectItem>
-              <SelectItem value="overdue">Overdue</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <Filter className="w-3 h-3" />
-          <span>
-            {filtered.length} of {items.length} monthly report assignments · Done: {statusPercentages.donePct}% · Reschedule: {statusPercentages.reschedulePct}% · Overdue: {statusPercentages.overduePct}%
-          </span>
-          {anyFilter && (
-            <Button size="sm" variant="ghost" onClick={() => { setSearch(''); setWeek('all'); setClassFilter('all'); setTutor('all'); setStatus('all'); }} className="h-6 px-2">Clear all</Button>
-          )}
-        </div>
-      </div>
-
       <div className="bg-card border border-border rounded-2xl overflow-hidden">
         {loading ? (
           <div className="flex justify-center py-14"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
         ) : paginated.length === 0 ? (
           <div className="py-14 text-center">
-            <p className="text-muted-foreground text-sm">No monthly report assignments match this view.</p>
-            {canManage && <p className="text-xs text-muted-foreground mt-1">Add an assignment or import an Excel file to get started.</p>}
+            <p className="text-muted-foreground text-sm">No monthly report assignments found for this month / period.</p>
+            {canManage && <p className="text-xs text-muted-foreground mt-1">Select another month/period or import an Excel file.</p>}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -543,14 +730,14 @@ export default function WeeklyFeedback() {
         classes={classes}
         tutors={tutors}
         courses={courses}
-        onSaved={loadAll}
+        onSaved={() => loadByMonth(selectedMonth, false)}
       />
       <ImportWeeklyFeedbackDialog
         open={importOpen}
         onOpenChange={setImportOpen}
         tutors={tutors}
         existingAssignments={items}
-        onImported={loadAll}
+        onImported={() => loadByMonth(selectedMonth, false)}
       />
       <ExportDialog
         open={exportOpen}
