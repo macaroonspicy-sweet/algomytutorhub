@@ -1,12 +1,10 @@
-const db = globalThis.__B44_DB__ || { auth:{ isAuthenticated: async()=>false, me: async()=>null }, entities:new Proxy({}, { get:()=>({ filter:async()=>[], get:async()=>null, create:async()=>({}), update:async()=>({}), delete:async()=>({}) }) }), integrations:{ Core:{ UploadFile:async()=>({ file_url:'' }) } } };
-
-import React, { useState, useEffect } from 'react';
-
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import { supabase } from '@/lib/supabaseClient';
 import { useAppAuth } from '@/lib/AppAuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Plus, Search, Filter, X, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight } from 'lucide-react';
+import { Plus, Search, Filter, X, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight, RefreshCw, Loader2 } from 'lucide-react';
 import { generateQCEvaluationPDF } from '@/lib/pdfGenerator';
 import QCRecordCard from '@/components/qc/QCRecordCard';
 import QCEvalFormDialog from '@/components/qc/QCEvalFormDialog';
@@ -17,10 +15,15 @@ import DeleteConfirmDialog from '@/components/ui/DeleteConfirmDialog';
 const MONTHS = ['January','February','March','April','May','June','July','August','September','October','November','December'];
 const GRADES = ['Excellent', 'Good', 'Fair', 'Needs Improvement', 'Critical'];
 
+const QC_RECORD_COLUMNS =
+  'id, tutor_id, tutor_name, tutor_photo, tutor_telegram, admin_qc_id, admin_qc_name, period, period_month, period_year, record_date, evaluation_score, final_grade, aspect_scores, notes, auto_generated_notes, class_link, is_sample, created_date';
+
 export default function QCTutor() {
   const { hasPermission, currentUser } = useAppAuth();
   const canDelete = hasPermission('qc_records_delete');
   const isTeamLeader = currentUser?.role === 'Team Leader';
+
+  const [loading, setLoading] = useState(true);
   const [records, setRecords] = useState([]);
   const [admins, setAdmins] = useState([]);
   const [tutors, setTutors] = useState([]);
@@ -36,22 +39,80 @@ export default function QCTutor() {
   const [currentPage, setCurrentPage] = useState(1);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [tgTarget, setTgTarget] = useState(null);
-  const ITEMS_PER_PAGE = 10; // 10 data per halaman
+  const aspectsCacheRef = useRef(null);
+  const ITEMS_PER_PAGE = 10;
 
-  useEffect(() => { loadData(); }, []);
+  // Load user lists once
+  const loadUsers = useCallback(async () => {
+    try {
+      const { data, error } = await supabase
+        .from('CustomUser')
+        .select('id, full_name, username, role, photo_url, telegram_account, is_active, is_sample');
 
-  const loadData = async () => {
-    const [recs, users] = await Promise.all([
-      db.entities.QCRecord.list('-created_date'),
-      db.entities.CustomUser.list(),
-    ]);
+      if (error) throw error;
+      const validUsers = (data || []).filter((u) => u.is_active !== false && !u.is_sample);
+      setAdmins(validUsers.filter((u) => u.role !== 'Tutor'));
+      setTutors(validUsers.filter((u) => u.role === 'Tutor' || u.role === 'Team Leader'));
+    } catch (err) {
+      toast.error('Failed to load users', { description: err.message });
+    }
+  }, []);
 
-    // Sorting Descending untuk memastikan data terbaru selalu berada di posisi pertama
-    const sortedRecs = [...(recs || [])].sort((a, b) => new Date(b.created_date || b.record_date || 0) - new Date(a.created_date || a.record_date || 0));
+  // Load QC records filtered at database level
+  const loadRecords = useCallback(async () => {
+    setLoading(true);
+    try {
+      const runQuery = async (columns) => {
+        let query = supabase
+          .from('QCRecord')
+          .select(columns)
+          .or('is_sample.is.null,is_sample.eq.false')
+          .order('created_date', { ascending: false });
 
-    setRecords(sortedRecs);
-    setAdmins(users.filter(u => u.role !== 'Tutor'));
-    setTutors(users.filter(u => u.role === 'Tutor' || u.role === 'Team Leader'));
+        if (filterPeriod !== 'all') query = query.eq('period', Number(filterPeriod));
+        if (filterMonth !== 'all') query = query.eq('period_month', Number(filterMonth));
+        if (filterYear !== 'all') query = query.eq('period_year', Number(filterYear));
+        if (filterGrade !== 'all') query = query.eq('final_grade', filterGrade);
+        if (filterMyOnly && currentUser?.id) query = query.eq('tutor_id', currentUser.id);
+
+        if (filterMonth === 'all' && filterYear === 'all') {
+          query = query.limit(250);
+        }
+
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const recs = await runQuery(QC_RECORD_COLUMNS).catch(() => runQuery('*'));
+      const sortedRecs = [...recs].sort(
+        (a, b) => new Date(b.created_date || b.record_date || 0) - new Date(a.created_date || a.record_date || 0)
+      );
+      setRecords(sortedRecs);
+    } catch (err) {
+      toast.error('Failed to load QC records', { description: err.message });
+    } finally {
+      setLoading(false);
+    }
+  }, [filterPeriod, filterMonth, filterYear, filterGrade, filterMyOnly, currentUser?.id]);
+
+  useEffect(() => {
+    loadUsers();
+  }, [loadUsers]);
+
+  useEffect(() => {
+    loadRecords();
+  }, [loadRecords]);
+
+  const getCachedAspects = async () => {
+    if (aspectsCacheRef.current) return aspectsCacheRef.current;
+    const { data, error } = await supabase
+      .from('QCEvaluationAspect')
+      .select('*')
+      .order('order_index', { ascending: true });
+    if (error) throw error;
+    aspectsCacheRef.current = data || [];
+    return aspectsCacheRef.current;
   };
 
   const handleDelete = (id) => {
@@ -63,15 +124,25 @@ export default function QCTutor() {
   };
 
   const confirmDelete = async () => {
-    await db.entities.QCRecord.delete(deleteTarget);
-    setDeleteTarget(null);
-    loadData();
-    toast.success('QC record deleted', { description: 'The QC record has been removed.' });
+    try {
+      const targetId = deleteTarget;
+      const { error } = await supabase.from('QCRecord').delete().eq('id', targetId);
+      if (error) throw error;
+      setRecords((prev) => prev.filter((item) => item.id !== targetId));
+      setDeleteTarget(null);
+      toast.success('QC record deleted', { description: 'The QC record has been removed.' });
+    } catch (err) {
+      toast.error('Failed to delete QC record', { description: err.message });
+    }
   };
 
   const handleDownloadPDF = async (record) => {
-    const aspects = await db.entities.QCEvaluationAspect.list('order_index');
-    await generateQCEvaluationPDF(record, aspects);
+    try {
+      const aspects = await getCachedAspects();
+      await generateQCEvaluationPDF(record, aspects);
+    } catch (err) {
+      toast.error('Failed to generate PDF', { description: err.message });
+    }
   };
 
   const handleSendTelegram = (record) => {
@@ -83,27 +154,37 @@ export default function QCTutor() {
     setTgTarget(record);
   };
 
-  const years = [...new Set(records.map(r => r.period_year))].filter(Boolean).sort((a,b) => b-a);
+  const years = useMemo(() => {
+    const currentYear = new Date().getFullYear();
+    const recordYears = records.map((r) => Number(r.period_year)).filter(Boolean);
+    return [...new Set([currentYear, currentYear - 1, ...recordYears])].sort((a, b) => b - a);
+  }, [records]);
+
   const hasFilters = search || filterPeriod !== 'all' || filterMonth !== 'all' || filterYear !== 'all' || filterGrade !== 'all' || filterMyOnly;
-  
-  const filtered = records
-    .filter(r => {
-      const matchSearch = !search || r.tutor_name?.toLowerCase().includes(search.toLowerCase()) || r.admin_qc_name?.toLowerCase().includes(search.toLowerCase());
-      const matchPeriod = filterPeriod === 'all' || String(r.period) === filterPeriod;
-      const matchMonth = filterMonth === 'all' || String(r.period_month) === filterMonth;
-      const matchYear = filterYear === 'all' || String(r.period_year) === filterYear;
-      const matchGrade = filterGrade === 'all' || r.final_grade === filterGrade;
-      const matchMyOnly = !filterMyOnly || r.tutor_id === currentUser.id;
-      return matchSearch && matchPeriod && matchMonth && matchYear && matchGrade && matchMyOnly;
-    })
-    .sort((a, b) => new Date(b.created_date || b.record_date || 0) - new Date(a.created_date || a.record_date || 0));
+
+  const filtered = useMemo(() => {
+    return records
+      .filter((r) => {
+        const matchSearch =
+          !search ||
+          r.tutor_name?.toLowerCase().includes(search.toLowerCase()) ||
+          r.admin_qc_name?.toLowerCase().includes(search.toLowerCase());
+        const matchPeriod = filterPeriod === 'all' || String(r.period) === filterPeriod;
+        const matchMonth = filterMonth === 'all' || String(r.period_month) === filterMonth;
+        const matchYear = filterYear === 'all' || String(r.period_year) === filterYear;
+        const matchGrade = filterGrade === 'all' || r.final_grade === filterGrade;
+        const matchMyOnly = !filterMyOnly || r.tutor_id === currentUser?.id;
+        return matchSearch && matchPeriod && matchMonth && matchYear && matchGrade && matchMyOnly;
+      })
+      .sort((a, b) => new Date(b.created_date || b.record_date || 0) - new Date(a.created_date || a.record_date || 0));
+  }, [records, search, filterPeriod, filterMonth, filterYear, filterGrade, filterMyOnly, currentUser?.id]);
 
   const totalPages = Math.ceil(filtered.length / ITEMS_PER_PAGE) || 1;
   const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
   const endIndex = startIndex + ITEMS_PER_PAGE;
   const paginatedFiltered = filtered.slice(startIndex, endIndex);
 
-  React.useEffect(() => {
+  useEffect(() => {
     setCurrentPage(1);
   }, [search, filterPeriod, filterMonth, filterYear, filterGrade, filterMyOnly]);
 
@@ -130,9 +211,20 @@ export default function QCTutor() {
           <h2 className="text-2xl font-bold text-foreground">QC Tutor Records</h2>
           <p className="text-muted-foreground text-sm mt-0.5">Quality control evaluations with per-aspect scoring</p>
         </div>
-        <Button onClick={() => { setEditing(null); setOpen(true); }} className="bg-primary hover:bg-primary/90 gap-2">
-          <Plus className="w-4 h-4" /> Add QC Record
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="icon"
+            onClick={loadRecords}
+            className="border-border"
+            title="Refresh Records"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </Button>
+          <Button onClick={() => { setEditing(null); setOpen(true); }} className="bg-primary hover:bg-primary/90 gap-2">
+            <Plus className="w-4 h-4" /> Add QC Record
+          </Button>
+        </div>
       </div>
 
       <div className="flex flex-wrap gap-2">
@@ -192,25 +284,31 @@ export default function QCTutor() {
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
-        {paginatedFiltered.map(r => (
-          <QCRecordCard
-            key={r.id || r.created_date}
-            record={r}
-            onEdit={(r) => { setEditing(r); setOpen(true); }}
-            onDelete={handleDelete}
-            onDownloadPDF={handleDownloadPDF}
-            onSendTelegram={handleSendTelegram}
-            sendingTg={!!sendingTg[r.id]}
-            canDelete={canDelete}
-          />
-        ))}
-        {paginatedFiltered.length === 0 && (
-          <div className="col-span-3 bg-card border border-border rounded-2xl p-12 text-center text-muted-foreground">
-            No QC records yet. Click "Add QC Record" to get started.
-          </div>
-        )}
-      </div>
+      {loading ? (
+        <div className="flex justify-center py-16">
+          <Loader2 className="w-7 h-7 animate-spin text-primary" />
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
+          {paginatedFiltered.map(r => (
+            <QCRecordCard
+              key={r.id || r.created_date}
+              record={r}
+              onEdit={(r) => { setEditing(r); setOpen(true); }}
+              onDelete={handleDelete}
+              onDownloadPDF={handleDownloadPDF}
+              onSendTelegram={handleSendTelegram}
+              sendingTg={!!sendingTg[r.id]}
+              canDelete={canDelete}
+            />
+          ))}
+          {paginatedFiltered.length === 0 && (
+            <div className="col-span-3 bg-card border border-border rounded-2xl p-12 text-center text-muted-foreground">
+              No QC records yet. Click "Add QC Record" to get started.
+            </div>
+          )}
+        </div>
+      )}
 
       {/* PURPLE STYLED PAGINATION UI */}
       {totalPages > 1 && (
@@ -284,7 +382,7 @@ export default function QCTutor() {
         editing={editing}
         admins={admins}
         tutors={tutors}
-        onSaved={loadData}
+        onSaved={loadRecords}
       />
 
       <DeleteConfirmDialog

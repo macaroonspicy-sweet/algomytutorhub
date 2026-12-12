@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
 import {
@@ -8,7 +8,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
-import { CalendarDays, FileSpreadsheet, Loader2, X } from 'lucide-react';
+import { CalendarDays, FileSpreadsheet, Loader2, RefreshCw, X } from 'lucide-react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -35,6 +35,51 @@ const MONTHS = [
   { value: '11', label: 'November' },
   { value: '12', label: 'December' },
 ];
+
+const SCHEDULE_COLUMNS =
+  'id, lesson_year, lesson_month, lesson_date, lesson_teacher, students_attended, students_raw, students_count, is_conducted, attendance_pct, is_test_group, course, group_title, lesson_title';
+
+const FEEDBACK_COLUMNS =
+  'id, tutor_id, tutor_name, status, is_done, lesson_number, notes, week_start_date, month, course_name, class_name, student_name, student_count, completed_count, is_sample';
+
+const QC_COLUMNS =
+  'id, tutor_id, tutor_name, period, period_month, period_year, record_date, evaluation_score, notes, auto_generated_notes, is_sample';
+
+const getPrevYearMonth = (yearNum, monthNum) => {
+  let m = monthNum - 1;
+  let y = yearNum;
+  if (m <= 0) {
+    m = 12;
+    y -= 1;
+  }
+  return { year: y, month: m };
+};
+
+const getTwoMonthDateBounds = (yearStr, monthStr) => {
+  if (yearStr === 'all') return null;
+  const year = Number(yearStr);
+  if (Number.isNaN(year)) return null;
+
+  if (monthStr === 'all') {
+    return {
+      startDate: `${year}-01-01`,
+      endDate: `${year}-12-31`,
+    };
+  }
+
+  const month = Number(monthStr);
+  if (Number.isNaN(month) || month < 1 || month > 12) return null;
+
+  const prev = getPrevYearMonth(year, month);
+  const startMonth = String(prev.month).padStart(2, '0');
+  const endMonth = String(month).padStart(2, '0');
+  const lastDay = String(new Date(year, month, 0).getDate()).padStart(2, '0');
+
+  return {
+    startDate: `${prev.year}-${startMonth}-01`,
+    endDate: `${year}-${endMonth}-${lastDay}`,
+  };
+};
 
 const normalizeName = (name) =>
   (name || '')
@@ -205,38 +250,20 @@ function ManagementDashboard() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [detailModal, setDetailModal] = useState(null);
 
-  const loadAll = async () => {
-    setLoading(true);
+  // Load reference tables once (small tables)
+  const loadReferenceData = useCallback(async () => {
     try {
-      let allSchedules = [];
-      let from = 0;
-      const step = 1000;
-      while (true) {
-        const { data, error } = await supabase
-          .from('BoScheduleRecord')
-          .select('*')
-          .range(from, from + step - 1);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        allSchedules = allSchedules.concat(data.filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
-        if (data.length < step) break;
-        from += step;
-      }
-
-      const [userRes, fbRes, meetRes, attRes, qcRes] = await Promise.all([
+      const [userRes, qcRes] = await Promise.all([
         supabase
           .from('CustomUser')
           .select('id, full_name, username, role, taught_courses, is_active, is_sample'),
-        supabase.from('WeeklyFeedbackAssignment').select('*'),
-        supabase.from('TutorMeeting').select('*'),
-        supabase.from('TutorMeetingAttendance').select('*'),
-        supabase.from('QCRecord').select('*'),
+        supabase
+          .from('QCRecord')
+          .select(QC_COLUMNS)
+          .then((res) => (res.error ? supabase.from('QCRecord').select('*') : res)),
       ]);
 
       if (userRes.error) throw userRes.error;
-      if (fbRes.error) throw fbRes.error;
-      if (meetRes.error) throw meetRes.error;
-      if (attRes.error) throw attRes.error;
       if (qcRes.error) throw qcRes.error;
 
       setTutors(
@@ -247,438 +274,517 @@ function ManagementDashboard() {
             ['Tutor', 'Team Leader'].includes(u.role)
         )
       );
-      setSchedules(allSchedules);
-      setFeedbackAssignments((fbRes.data || []).filter((a) => !a.is_sample));
-      setMeetings(meetRes.data || []);
-      setMeetingAttendances(attRes.data || []);
       setQcRecords((qcRes.data || []).filter((q) => !q.is_sample));
+    } catch (err) {
+      toast.error('Failed to load reference data', { description: err.message });
+    }
+  }, []);
+
+  // Load heavy tables strictly for selected period (+ previous month for delta comparison)
+  const loadPeriodData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const bounds = getTwoMonthDateBounds(selectedYear, selectedMonth);
+
+      const fetchSchedules = async (columns) => {
+        let rows = [];
+        let from = 0;
+        const step = 1000;
+
+        while (true) {
+          let query = supabase
+            .from('BoScheduleRecord')
+            .select(columns)
+            .range(from, from + step - 1);
+
+          if (selectedYear !== 'all' && selectedMonth !== 'all') {
+            const curY = Number(selectedYear);
+            const curM = Number(selectedMonth);
+            const prev = getPrevYearMonth(curY, curM);
+            if (prev.year === curY) {
+              query = query.eq('lesson_year', curY).in('lesson_month', [curM, prev.month]);
+            } else {
+              query = query.or(
+                `and(lesson_year.eq.${curY},lesson_month.eq.${curM}),and(lesson_year.eq.${prev.year},lesson_month.eq.${prev.month})`
+              );
+            }
+          } else if (selectedYear !== 'all') {
+            query = query.eq('lesson_year', Number(selectedYear));
+          }
+
+          const { data, error } = await query;
+          if (error) throw error;
+          if (!data || data.length === 0) break;
+          rows = rows.concat(data.filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
+          if (data.length < step) break;
+          from += step;
+        }
+        return rows;
+      };
+
+      const fetchFeedbacks = async (columns) => {
+        let query = supabase.from('WeeklyFeedbackAssignment').select(columns);
+        if (bounds) {
+          query = query.or(
+            `week_start_date.is.null,and(week_start_date.gte.${bounds.startDate},week_start_date.lte.${bounds.endDate})`
+          );
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return (data || []).filter((a) => !a.is_sample);
+      };
+
+      const fetchMeetings = async () => {
+        let query = supabase.from('TutorMeeting').select('id, meeting_date, topic');
+        if (bounds) {
+          query = query
+            .gte('meeting_date', bounds.startDate)
+            .lte('meeting_date', bounds.endDate);
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const [schedData, fbData, meetData] = await Promise.all([
+        fetchSchedules(SCHEDULE_COLUMNS).catch(() => fetchSchedules('*')),
+        fetchFeedbacks(FEEDBACK_COLUMNS).catch(() => fetchFeedbacks('*')),
+        fetchMeetings(),
+      ]);
+
+      setSchedules(schedData);
+      setFeedbackAssignments(fbData);
+      setMeetings(meetData);
+
+      const meetingIds = meetData.map((m) => m.id).filter(Boolean);
+      if (meetingIds.length > 0) {
+        const { data: attData, error: attErr } = await supabase
+          .from('TutorMeetingAttendance')
+          .select('id, meeting_id, tutor_id, tutor_name, status')
+          .in('meeting_id', meetingIds);
+
+        if (attErr) throw attErr;
+        setMeetingAttendances(attData || []);
+      } else {
+        setMeetingAttendances([]);
+      }
     } catch (err) {
       toast.error('Failed to load Management Dashboard', { description: err.message });
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedYear, selectedMonth]);
 
   useEffect(() => {
-    loadAll();
-  }, []);
+    loadReferenceData();
+  }, [loadReferenceData]);
 
-  const computePeriodSnapshot = (yearVal, monthVal, categoryVal) => {
-    const matchMonth = (mNum) => monthVal === 'all' || String(Number(mNum)) === String(monthVal);
-    const matchYear = (yNum) => yearVal === 'all' || String(yNum) === String(yearVal);
-    const matchDateYM = (dateStr) => {
-      if (!dateStr) return true;
-      const str = String(dateStr).trim();
-      const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})/);
-      if (isoMatch) {
-        return matchYear(isoMatch[1]) && matchMonth(isoMatch[2]);
-      }
-      const parsed = new Date(str);
-      if (!Number.isNaN(parsed.getTime())) {
-        return matchYear(parsed.getFullYear()) && matchMonth(parsed.getMonth() + 1);
-      }
-      return true;
-    };
+  useEffect(() => {
+    loadPeriodData();
+  }, [loadPeriodData]);
 
-    const tutorCategoryMap = new Map();
-    tutors.forEach((t) => {
-      const tName = t.full_name || t.username || '';
-      const schedSample = schedules
-        .filter((r) => isSameTutor(r.lesson_teacher, tName))
-        .slice(0, 5)
-        .map((r) => `${r.course || ''} ${r.group_title || ''}`)
-        .join(' ');
-      tutorCategoryMap.set(t.id, resolveTutorCategory(t, schedSample));
-    });
+  const handleRefresh = () => {
+    loadReferenceData();
+    loadPeriodData();
+  };
 
-    const getCategoryForRecord = (tutorId, tutorName, textHint) => {
-      if (tutorId && tutorCategoryMap.has(tutorId)) return tutorCategoryMap.get(tutorId);
-      const matchedTutor = tutors.find((t) => isSameTutor(t.full_name || t.username, tutorName));
-      if (matchedTutor && tutorCategoryMap.has(matchedTutor.id)) {
-        return tutorCategoryMap.get(matchedTutor.id);
-      }
-      return inferCategoryFromText(textHint);
-    };
+  const computePeriodSnapshot = useCallback(
+    (yearVal, monthVal, categoryVal) => {
+      const matchMonth = (mNum) => monthVal === 'all' || String(Number(mNum)) === String(monthVal);
+      const matchYear = (yNum) => yearVal === 'all' || String(yNum) === String(yearVal);
+      const matchDateYM = (dateStr) => {
+        if (!dateStr) return true;
+        const str = String(dateStr).trim();
+        const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})/);
+        if (isoMatch) {
+          return matchYear(isoMatch[1]) && matchMonth(isoMatch[2]);
+        }
+        const parsed = new Date(str);
+        if (!Number.isNaN(parsed.getTime())) {
+          return matchYear(parsed.getFullYear()) && matchMonth(parsed.getMonth() + 1);
+        }
+        return true;
+      };
 
-    // 1. Schedules (Attendance)
-    const periodSchedules = schedules.filter((r) => {
-      if (r.is_test_group) return false;
-      if (!matchYear(r.lesson_year) || !matchMonth(r.lesson_month)) return false;
-      const cat = getCategoryForRecord(
-        null,
-        r.lesson_teacher,
-        `${r.course || ''} ${r.group_title || ''} ${r.lesson_title || ''}`
+      const tutorCategoryMap = new Map();
+      tutors.forEach((t) => {
+        const tName = t.full_name || t.username || '';
+        const schedSample = schedules
+          .filter((r) => isSameTutor(r.lesson_teacher, tName))
+          .slice(0, 5)
+          .map((r) => `${r.course || ''} ${r.group_title || ''}`)
+          .join(' ');
+        tutorCategoryMap.set(t.id, resolveTutorCategory(t, schedSample));
+      });
+
+      const getCategoryForRecord = (tutorId, tutorName, textHint) => {
+        if (tutorId && tutorCategoryMap.has(tutorId)) return tutorCategoryMap.get(tutorId);
+        const matchedTutor = tutors.find((t) => isSameTutor(t.full_name || t.username, tutorName));
+        if (matchedTutor && tutorCategoryMap.has(matchedTutor.id)) {
+          return tutorCategoryMap.get(matchedTutor.id);
+        }
+        return inferCategoryFromText(textHint);
+      };
+
+      // 1. Schedules (Attendance)
+      const periodSchedules = schedules.filter((r) => {
+        if (r.is_test_group) return false;
+        if (!matchYear(r.lesson_year) || !matchMonth(r.lesson_month)) return false;
+        const cat = getCategoryForRecord(
+          null,
+          r.lesson_teacher,
+          `${r.course || ''} ${r.group_title || ''} ${r.lesson_title || ''}`
+        );
+        if (categoryVal !== 'all' && cat !== categoryVal) return false;
+        return true;
+      });
+
+      const conductedSchedules = periodSchedules.filter(isLessonConducted);
+      const studentsAttended = conductedSchedules.reduce(
+        (sum, r) => sum + (Number(r.students_attended) || 0),
+        0
       );
-      if (categoryVal !== 'all' && cat !== categoryVal) return false;
-      return true;
-    });
+      const shouldAttend = conductedSchedules.reduce(
+        (sum, r) => sum + parseExpectedStudentsCount(r),
+        0
+      );
+      const overallAttendancePct =
+        shouldAttend > 0 ? Number(((studentsAttended / shouldAttend) * 100).toFixed(1)) : 0;
 
-    const conductedSchedules = periodSchedules.filter(isLessonConducted);
-    const studentsAttended = conductedSchedules.reduce(
-      (sum, r) => sum + (Number(r.students_attended) || 0),
-      0
-    );
-    const shouldAttend = conductedSchedules.reduce(
-      (sum, r) => sum + parseExpectedStudentsCount(r),
-      0
-    );
-    const overallAttendancePct =
-      shouldAttend > 0 ? Number(((studentsAttended / shouldAttend) * 100).toFixed(1)) : 0;
+      const weeklyBars = ['W1', 'W2', 'W3', 'W4'].map((wk) => {
+        const items = conductedSchedules.filter((r) => getWeekBucket(r.lesson_date) === wk);
+        const att = items.reduce((s, r) => s + (Number(r.students_attended) || 0), 0);
+        const exp = items.reduce((s, r) => s + parseExpectedStudentsCount(r), 0);
+        const hasData = items.length > 0 && exp > 0;
+        const pct = hasData ? Number(((att / exp) * 100).toFixed(1)) : null;
+        return { week: wk, pct, hasData, attended: att, enrolled: exp };
+      });
 
-    const weeklyBars = ['W1', 'W2', 'W3', 'W4'].map((wk) => {
-      const items = conductedSchedules.filter((r) => getWeekBucket(r.lesson_date) === wk);
-      const att = items.reduce((s, r) => s + (Number(r.students_attended) || 0), 0);
-      const exp = items.reduce((s, r) => s + parseExpectedStudentsCount(r), 0);
-      const hasData = items.length > 0 && exp > 0;
-      const pct = hasData ? Number(((att / exp) * 100).toFixed(1)) : null;
-      return { week: wk, pct, hasData, attended: att, enrolled: exp };
-    });
+      // 2. Monthly Meetings
+      const periodMeetings = meetings.filter((m) => matchDateYM(m.meeting_date));
+      const meetingMap = new Map(periodMeetings.map((m) => [m.id, m]));
+      const meetingIds = new Set(periodMeetings.map((m) => m.id));
 
-    // 2. Monthly Meetings
-    const periodMeetings = meetings.filter((m) => matchDateYM(m.meeting_date));
-    const meetingMap = new Map(periodMeetings.map((m) => [m.id, m]));
-    const meetingIds = new Set(periodMeetings.map((m) => m.id));
+      // 3. Monthly Feedback (WeeklyFeedbackAssignment - monthly feedback only)
+      const periodMonthlyFeedback = feedbackAssignments.filter((a) => {
+        if (!isMonthlyFeedbackAssignment(a)) return false;
+        if (a.week_start_date) {
+          if (!matchDateYM(a.week_start_date)) return false;
+        } else if (monthVal !== 'all' && a.month) {
+          const mLabel = MONTHS.find((m) => m.value === String(monthVal))?.label.toLowerCase();
+          if (
+            String(a.month) !== String(monthVal) &&
+            !String(a.month).toLowerCase().includes(mLabel || '___')
+          ) {
+            return false;
+          }
+        }
+        const cat = getCategoryForRecord(
+          a.tutor_id,
+          a.tutor_name,
+          `${a.course_name || ''} ${a.class_name || ''} ${a.notes || ''}`
+        );
+        if (categoryVal !== 'all' && cat !== categoryVal) return false;
+        return true;
+      });
 
-    // 3. Monthly Feedback (WeeklyFeedbackAssignment - monthly feedback only)
-    const periodMonthlyFeedback = feedbackAssignments.filter((a) => {
-      if (!isMonthlyFeedbackAssignment(a)) return false;
-      if (a.week_start_date) {
-        if (!matchDateYM(a.week_start_date)) return false;
-      } else if (monthVal !== 'all' && a.month) {
-        const mLabel = MONTHS.find((m) => m.value === String(monthVal))?.label.toLowerCase();
+      // 4. QC Records (QCRecord: period 1 = P1, period 2 = P2)
+      const periodQc = qcRecords.filter((q) => {
+        if (q.evaluation_score === null || q.evaluation_score === undefined) return false;
+        if (q.period_year !== undefined && q.period_year !== null && !matchYear(q.period_year)) {
+          return false;
+        }
+        if (q.period_month !== undefined && q.period_month !== null && !matchMonth(q.period_month)) {
+          return false;
+        }
         if (
-          String(a.month) !== String(monthVal) &&
-          !String(a.month).toLowerCase().includes(mLabel || '___')
+          (q.period_year === undefined || q.period_year === null) &&
+          q.record_date &&
+          !matchDateYM(q.record_date)
         ) {
           return false;
         }
-      }
-      const cat = getCategoryForRecord(
-        a.tutor_id,
-        a.tutor_name,
-        `${a.course_name || ''} ${a.class_name || ''} ${a.notes || ''}`
-      );
-      if (categoryVal !== 'all' && cat !== categoryVal) return false;
-      return true;
-    });
+        const cat = getCategoryForRecord(q.tutor_id, q.tutor_name, q.notes || '');
+        if (categoryVal !== 'all' && cat !== categoryVal) return false;
+        return true;
+      });
 
-    // 4. QC Records (QCRecord: period 1 = P1, period 2 = P2)
-    const periodQc = qcRecords.filter((q) => {
-      if (q.evaluation_score === null || q.evaluation_score === undefined) return false;
-      if (q.period_year !== undefined && q.period_year !== null && !matchYear(q.period_year)) {
-        return false;
-      }
-      if (q.period_month !== undefined && q.period_month !== null && !matchMonth(q.period_month)) {
-        return false;
-      }
-      if (
-        (q.period_year === undefined || q.period_year === null) &&
-        q.record_date &&
-        !matchDateYM(q.record_date)
-      ) {
-        return false;
-      }
-      const cat = getCategoryForRecord(q.tutor_id, q.tutor_name, q.notes || '');
-      if (categoryVal !== 'all' && cat !== categoryVal) return false;
-      return true;
-    });
+      // 5. Project completion has no database table/records yet
+      const projectCompletionPct = null;
+      const completedTasksCount = null;
+      const dueTasksCount = null;
+      const tutorsBelow70Project = null;
 
-    // 5. Project completion has no database table/records yet
-    const projectCompletionPct = null;
-    const completedTasksCount = null;
-    const dueTasksCount = null;
-    const tutorsBelow70Project = null;
+      const tutorRoster = tutors.filter((t) => {
+        if (categoryVal === 'all') return true;
+        return tutorCategoryMap.get(t.id) === categoryVal;
+      });
 
-    const tutorRoster = tutors.filter((t) => {
-      if (categoryVal === 'all') return true;
-      return tutorCategoryMap.get(t.id) === categoryVal;
-    });
+      const scorecards = tutorRoster.map((tutor) => {
+        const tName = tutor.full_name || tutor.username || 'Unknown';
+        const category = tutorCategoryMap.get(tutor.id) || 'Coding';
 
-    const scorecards = tutorRoster.map((tutor) => {
-      const tName = tutor.full_name || tutor.username || 'Unknown';
-      const category = tutorCategoryMap.get(tutor.id) || 'Coding';
+        const tSchedules = conductedSchedules.filter((r) => isSameTutor(r.lesson_teacher, tName));
+        const tAtt = tSchedules.reduce((s, r) => s + (Number(r.students_attended) || 0), 0);
+        const tExp = tSchedules.reduce((s, r) => s + parseExpectedStudentsCount(r), 0);
+        const attendancePct = tExp > 0 ? Number(((tAtt / tExp) * 100).toFixed(1)) : null;
 
-      const tSchedules = conductedSchedules.filter((r) => isSameTutor(r.lesson_teacher, tName));
-      const tAtt = tSchedules.reduce((s, r) => s + (Number(r.students_attended) || 0), 0);
-      const tExp = tSchedules.reduce((s, r) => s + parseExpectedStudentsCount(r), 0);
-      const attendancePct = tExp > 0 ? Number(((tAtt / tExp) * 100).toFixed(1)) : null;
-
-      const tMeetAtt = meetingAttendances.filter(
-        (att) =>
-          meetingIds.has(att.meeting_id) &&
-          (att.tutor_id === tutor.id || isSameTutor(att.tutor_name, tName))
-      );
-      const presentCount = tMeetAtt.filter(
-        (r) => normalizeAttendanceStatus(r.status) === 'Present'
-      ).length;
-      const excusedCount = tMeetAtt.filter(
-        (r) => normalizeAttendanceStatus(r.status) === 'Excused'
-      ).length;
-      const absentCount = tMeetAtt.filter(
-        (r) => normalizeAttendanceStatus(r.status) === 'Absent'
-      ).length;
-
-      let meetingsPct = null;
-      if (tMeetAtt.length > 0) {
-        meetingsPct = Number(
-          (((presentCount * 1 + excusedCount * 0.75) / tMeetAtt.length) * 100).toFixed(1)
+        const tMeetAtt = meetingAttendances.filter(
+          (att) =>
+            meetingIds.has(att.meeting_id) &&
+            (att.tutor_id === tutor.id || isSameTutor(att.tutor_name, tName))
         );
-      }
+        const presentCount = tMeetAtt.filter(
+          (r) => normalizeAttendanceStatus(r.status) === 'Present'
+        ).length;
+        const excusedCount = tMeetAtt.filter(
+          (r) => normalizeAttendanceStatus(r.status) === 'Excused'
+        ).length;
+        const absentCount = tMeetAtt.filter(
+          (r) => normalizeAttendanceStatus(r.status) === 'Absent'
+        ).length;
 
-      const tMonthlyFb = periodMonthlyFeedback.filter(
-        (a) => (a.tutor_id && a.tutor_id === tutor.id) || isSameTutor(a.tutor_name, tName)
-      );
-      const fbCompletedCount = tMonthlyFb.filter(
-        (item) => getMonthlyFeedbackCompletionRatio(item) >= 1
+        let meetingsPct = null;
+        if (tMeetAtt.length > 0) {
+          meetingsPct = Number(
+            (((presentCount * 1 + excusedCount * 0.75) / tMeetAtt.length) * 100).toFixed(1)
+          );
+        }
+
+        const tMonthlyFb = periodMonthlyFeedback.filter(
+          (a) => (a.tutor_id && a.tutor_id === tutor.id) || isSameTutor(a.tutor_name, tName)
+        );
+        const fbCompletedCount = tMonthlyFb.filter(
+          (item) => getMonthlyFeedbackCompletionRatio(item) >= 1
+        ).length;
+
+        let feedbackPct = null;
+        if (tMonthlyFb.length > 0) {
+          const totalRatio = tMonthlyFb.reduce(
+            (sum, item) => sum + getMonthlyFeedbackCompletionRatio(item),
+            0
+          );
+          feedbackPct = Number(((totalRatio / tMonthlyFb.length) * 100).toFixed(1));
+        }
+
+        const discParts = [meetingsPct, feedbackPct].filter((v) => v !== null);
+        const disciplinePct =
+          discParts.length > 0
+            ? Number((discParts.reduce((a, b) => a + b, 0) / discParts.length).toFixed(1))
+            : null;
+
+        const tQc = periodQc.filter(
+          (q) => (q.tutor_id && q.tutor_id === tutor.id) || isSameTutor(q.tutor_name, tName)
+        );
+        const p1Items = tQc.filter((q) => Number(q.period) === 1);
+        const p2Items = tQc.filter((q) => Number(q.period) === 2);
+
+        const avgScore = (arr) =>
+          arr.length > 0
+            ? Number(
+                (arr.reduce((s, x) => s + Number(x.evaluation_score || 0), 0) / arr.length).toFixed(
+                  1
+                )
+              )
+            : null;
+
+        const qcScore = avgScore(tQc);
+        const p1Score = avgScore(p1Items);
+        const p2Score = avgScore(p2Items);
+
+        const tutorProjectCompletionPct = null;
+        const qcProjectScore = qcScore;
+        const overallScore =
+          disciplinePct !== null && qcProjectScore !== null
+            ? Number(((disciplinePct + qcProjectScore) / 2).toFixed(1))
+            : disciplinePct ?? qcProjectScore ?? null;
+
+        let tier = 'no_classes';
+        if (tSchedules.length === 0 && overallScore === null) {
+          tier = 'no_classes';
+        } else if ((overallScore ?? 0) >= 90) {
+          tier = 'high';
+        } else if ((overallScore ?? 0) >= 80) {
+          tier = 'stable';
+        } else if ((overallScore ?? 0) >= 70) {
+          tier = 'need_improvement';
+        } else {
+          tier = 'low';
+        }
+
+        return {
+          id: tutor.id,
+          tutor: tName,
+          category,
+          attendancePct,
+          conductedLessonsCount: tSchedules.length,
+          studentsAttendedCount: tAtt,
+          expectedStudentsCount: tExp,
+          scheduleItems: tSchedules,
+          meetingsPct,
+          presentCount,
+          excusedCount,
+          absentCount,
+          meetingItems: tMeetAtt.map((att) => ({
+            ...att,
+            topic: meetingMap.get(att.meeting_id)?.topic || 'Tutor Meeting',
+            meeting_date: meetingMap.get(att.meeting_id)?.meeting_date || '-',
+          })),
+          feedbackPct,
+          fbCompletedCount,
+          fbTotalCount: tMonthlyFb.length,
+          feedbackItems: tMonthlyFb,
+          disciplinePct,
+          qcScore,
+          p1Score,
+          p2Score,
+          qcItems: tQc,
+          projectCompletionPct: tutorProjectCompletionPct,
+          qcProjectScore,
+          overallScore,
+          tier,
+        };
+      });
+
+      const activeScorecards = scorecards.filter((s) => s.tier !== 'no_classes');
+      const tutorsBelow70Attendance = activeScorecards.filter(
+        (s) => s.attendancePct !== null && s.attendancePct < 70
       ).length;
 
-      let feedbackPct = null;
-      if (tMonthlyFb.length > 0) {
-        const totalRatio = tMonthlyFb.reduce(
-          (sum, item) => sum + getMonthlyFeedbackCompletionRatio(item),
-          0
-        );
-        feedbackPct = Number(((totalRatio / tMonthlyFb.length) * 100).toFixed(1));
-      }
-
-      const discParts = [meetingsPct, feedbackPct].filter((v) => v !== null);
-      const disciplinePct =
-        discParts.length > 0
-          ? Number((discParts.reduce((a, b) => a + b, 0) / discParts.length).toFixed(1))
-          : null;
-
-      const tQc = periodQc.filter(
-        (q) => (q.tutor_id && q.tutor_id === tutor.id) || isSameTutor(q.tutor_name, tName)
-      );
-      const p1Items = tQc.filter((q) => Number(q.period) === 1);
-      const p2Items = tQc.filter((q) => Number(q.period) === 2);
-
-      const avgScore = (arr) =>
-        arr.length > 0
+      const meetingScorecards = scorecards.filter((s) => s.meetingsPct !== null);
+      const monthlyMeetingsPct =
+        meetingScorecards.length > 0
           ? Number(
-              (arr.reduce((s, x) => s + Number(x.evaluation_score || 0), 0) / arr.length).toFixed(1)
+              (
+                meetingScorecards.reduce((a, b) => a + b.meetingsPct, 0) / meetingScorecards.length
+              ).toFixed(1)
+            )
+          : null;
+      const tutorsAttendedMeeting = meetingScorecards.filter((s) => s.meetingsPct > 0).length;
+      const totalMeetingRoster = meetingScorecards.length;
+
+      const feedbackScorecards = scorecards.filter((s) => s.feedbackPct !== null);
+      const monthlyFeedbackPct =
+        periodMonthlyFeedback.length > 0
+          ? Number(
+              (
+                (periodMonthlyFeedback.reduce(
+                  (sum, item) => sum + getMonthlyFeedbackCompletionRatio(item),
+                  0
+                ) /
+                  periodMonthlyFeedback.length) *
+                100
+              ).toFixed(1)
+            )
+          : null;
+      const tutorsBelow70Feedback = feedbackScorecards.filter((s) => s.feedbackPct < 70).length;
+
+      const discValues = [monthlyMeetingsPct, monthlyFeedbackPct].filter((v) => v !== null);
+      const disciplinePct =
+        discValues.length > 0
+          ? Number((discValues.reduce((a, b) => a + b, 0) / discValues.length).toFixed(1))
+          : null;
+      const tutorsBelow70Discipline = activeScorecards.filter(
+        (s) => s.disciplinePct !== null && s.disciplinePct < 70
+      ).length;
+
+      const qcAvg =
+        periodQc.length > 0
+          ? Number(
+              (
+                periodQc.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / periodQc.length
+              ).toFixed(1)
             )
           : null;
 
-      const qcScore = avgScore(tQc);
-      const p1Score = avgScore(p1Items);
-      const p2Score = avgScore(p2Items);
+      const p1All = periodQc.filter((q) => Number(q.period) === 1);
+      const p2All = periodQc.filter((q) => Number(q.period) === 2);
 
-      const tutorProjectCompletionPct = null;
-      const qcProjectScore = qcScore;
-      const overallScore =
-        disciplinePct !== null && qcProjectScore !== null
-          ? Number(((disciplinePct + qcProjectScore) / 2).toFixed(1))
-          : disciplinePct ?? qcProjectScore ?? null;
+      const p1Avg =
+        p1All.length > 0
+          ? Number(
+              (p1All.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / p1All.length).toFixed(
+                1
+              )
+            )
+          : null;
+      const p2Avg =
+        p2All.length > 0
+          ? Number(
+              (p2All.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / p2All.length).toFixed(
+                1
+              )
+            )
+          : 'Not scored';
 
-      let tier = 'no_classes';
-      if (tSchedules.length === 0 && overallScore === null) {
-        tier = 'no_classes';
-      } else if ((overallScore ?? 0) >= 90) {
-        tier = 'high';
-      } else if ((overallScore ?? 0) >= 80) {
-        tier = 'stable';
-      } else if ((overallScore ?? 0) >= 70) {
-        tier = 'need_improvement';
-      } else {
-        tier = 'low';
-      }
+      const tutorsWithNoQc = activeScorecards.filter((s) => s.qcScore === null).length;
+      const qcPlusProjectScore = qcAvg;
+      const tutorsBelow70QcProj = activeScorecards.filter(
+        (s) => s.qcProjectScore !== null && s.qcProjectScore < 70
+      ).length;
+
+      const sortedScorecards = scorecards.sort((a, b) => {
+        if (a.overallScore === null && b.overallScore === null) return a.tutor.localeCompare(b.tutor);
+        if (a.overallScore === null) return 1;
+        if (b.overallScore === null) return -1;
+        return b.overallScore - a.overallScore;
+      });
+
+      const tierCounts = {
+        high: scorecards.filter((s) => s.tier === 'high').length,
+        stable: scorecards.filter((s) => s.tier === 'stable').length,
+        need_improvement: scorecards.filter((s) => s.tier === 'need_improvement').length,
+        low: scorecards.filter((s) => s.tier === 'low').length,
+        no_classes: scorecards.filter((s) => s.tier === 'no_classes').length,
+      };
 
       return {
-        id: tutor.id,
-        tutor: tName,
-        category,
-        attendancePct,
-        conductedLessonsCount: tSchedules.length,
-        studentsAttendedCount: tAtt,
-        expectedStudentsCount: tExp,
-        scheduleItems: tSchedules,
-        meetingsPct,
-        presentCount,
-        excusedCount,
-        absentCount,
-        meetingItems: tMeetAtt.map((att) => ({
-          ...att,
-          topic: meetingMap.get(att.meeting_id)?.topic || 'Tutor Meeting',
-          meeting_date: meetingMap.get(att.meeting_id)?.meeting_date || '-',
-        })),
-        feedbackPct,
-        fbCompletedCount,
-        fbTotalCount: tMonthlyFb.length,
-        feedbackItems: tMonthlyFb,
+        overallAttendancePct,
+        studentsAttended,
+        shouldAttend,
+        tutorsBelow70Attendance,
+        weeklyBars,
         disciplinePct,
-        qcScore,
-        p1Score,
-        p2Score,
-        qcItems: tQc,
-        projectCompletionPct: tutorProjectCompletionPct,
-        qcProjectScore,
-        overallScore,
-        tier,
+        monthlyMeetingsPct,
+        tutorsAttendedMeeting,
+        totalMeetingRoster,
+        monthlyFeedbackPct,
+        tutorsBelow70Feedback,
+        tutorsBelow70Discipline,
+        qcAvg,
+        p1Avg,
+        p2Avg,
+        tutorsWithNoQc,
+        projectCompletionPct,
+        completedTasksCount,
+        dueTasksCount,
+        tutorsBelow70Project,
+        qcPlusProjectScore,
+        tutorsBelow70QcProj,
+        scorecards: sortedScorecards,
+        tierCounts,
       };
-    });
-
-    const activeScorecards = scorecards.filter((s) => s.tier !== 'no_classes');
-    const tutorsBelow70Attendance = activeScorecards.filter(
-      (s) => s.attendancePct !== null && s.attendancePct < 70
-    ).length;
-
-    const meetingScorecards = scorecards.filter((s) => s.meetingsPct !== null);
-    const monthlyMeetingsPct =
-      meetingScorecards.length > 0
-        ? Number(
-            (
-              meetingScorecards.reduce((a, b) => a + b.meetingsPct, 0) / meetingScorecards.length
-            ).toFixed(1)
-          )
-        : null;
-    const tutorsAttendedMeeting = meetingScorecards.filter((s) => s.meetingsPct > 0).length;
-    const totalMeetingRoster = meetingScorecards.length;
-
-    const feedbackScorecards = scorecards.filter((s) => s.feedbackPct !== null);
-    const monthlyFeedbackPct =
-      periodMonthlyFeedback.length > 0
-        ? Number(
-            (
-              (periodMonthlyFeedback.reduce(
-                (sum, item) => sum + getMonthlyFeedbackCompletionRatio(item),
-                0
-              ) /
-                periodMonthlyFeedback.length) *
-              100
-            ).toFixed(1)
-          )
-        : null;
-    const tutorsBelow70Feedback = feedbackScorecards.filter((s) => s.feedbackPct < 70).length;
-
-    const discValues = [monthlyMeetingsPct, monthlyFeedbackPct].filter((v) => v !== null);
-    const disciplinePct =
-      discValues.length > 0
-        ? Number((discValues.reduce((a, b) => a + b, 0) / discValues.length).toFixed(1))
-        : null;
-    const tutorsBelow70Discipline = activeScorecards.filter(
-      (s) => s.disciplinePct !== null && s.disciplinePct < 70
-    ).length;
-
-    const qcAvg =
-      periodQc.length > 0
-        ? Number(
-            (
-              periodQc.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / periodQc.length
-            ).toFixed(1)
-          )
-        : null;
-
-    const p1All = periodQc.filter((q) => Number(q.period) === 1);
-    const p2All = periodQc.filter((q) => Number(q.period) === 2);
-
-    const p1Avg =
-      p1All.length > 0
-        ? Number(
-            (p1All.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / p1All.length).toFixed(
-              1
-            )
-          )
-        : null;
-    const p2Avg =
-      p2All.length > 0
-        ? Number(
-            (p2All.reduce((s, q) => s + Number(q.evaluation_score || 0), 0) / p2All.length).toFixed(
-              1
-            )
-          )
-        : 'Not scored';
-
-    const tutorsWithNoQc = activeScorecards.filter((s) => s.qcScore === null).length;
-    const qcPlusProjectScore = qcAvg;
-    const tutorsBelow70QcProj = activeScorecards.filter(
-      (s) => s.qcProjectScore !== null && s.qcProjectScore < 70
-    ).length;
-
-    const sortedScorecards = scorecards.sort((a, b) => {
-      if (a.overallScore === null && b.overallScore === null) return a.tutor.localeCompare(b.tutor);
-      if (a.overallScore === null) return 1;
-      if (b.overallScore === null) return -1;
-      return b.overallScore - a.overallScore;
-    });
-
-    const tierCounts = {
-      high: scorecards.filter((s) => s.tier === 'high').length,
-      stable: scorecards.filter((s) => s.tier === 'stable').length,
-      need_improvement: scorecards.filter((s) => s.tier === 'need_improvement').length,
-      low: scorecards.filter((s) => s.tier === 'low').length,
-      no_classes: scorecards.filter((s) => s.tier === 'no_classes').length,
-    };
-
-    return {
-      overallAttendancePct,
-      studentsAttended,
-      shouldAttend,
-      tutorsBelow70Attendance,
-      weeklyBars,
-      disciplinePct,
-      monthlyMeetingsPct,
-      tutorsAttendedMeeting,
-      totalMeetingRoster,
-      monthlyFeedbackPct,
-      tutorsBelow70Feedback,
-      tutorsBelow70Discipline,
-      qcAvg,
-      p1Avg,
-      p2Avg,
-      tutorsWithNoQc,
-      projectCompletionPct,
-      completedTasksCount,
-      dueTasksCount,
-      tutorsBelow70Project,
-      qcPlusProjectScore,
-      tutorsBelow70QcProj,
-      scorecards: sortedScorecards,
-      tierCounts,
-    };
-  };
+    },
+    [tutors, schedules, feedbackAssignments, meetings, meetingAttendances, qcRecords]
+  );
 
   const currentSnapshot = useMemo(
     () => computePeriodSnapshot(selectedYear, selectedMonth, selectedCategory),
-    [
-      tutors,
-      schedules,
-      feedbackAssignments,
-      meetings,
-      meetingAttendances,
-      qcRecords,
-      selectedYear,
-      selectedMonth,
-      selectedCategory,
-    ]
+    [computePeriodSnapshot, selectedYear, selectedMonth, selectedCategory]
   );
 
   const prevMonthInfo = useMemo(() => {
     if (selectedMonth === 'all') return null;
-    let m = Number(selectedMonth) - 1;
-    let y = Number(selectedYear) || 2026;
-    if (m <= 0) {
-      m = 12;
-      y -= 1;
-    }
+    const prev = getPrevYearMonth(Number(selectedYear) || 2026, Number(selectedMonth));
     const shortLabel =
-      MONTHS.find((item) => Number(item.value) === m)?.label.slice(0, 3) || 'Prev';
-    return { month: String(m), year: String(y), shortLabel };
+      MONTHS.find((item) => Number(item.value) === prev.month)?.label.slice(0, 3) || 'Prev';
+    return { month: String(prev.month), year: String(prev.year), shortLabel };
   }, [selectedMonth, selectedYear]);
 
   const prevSnapshot = useMemo(() => {
     if (!prevMonthInfo) return null;
     return computePeriodSnapshot(prevMonthInfo.year, prevMonthInfo.month, selectedCategory);
-  }, [
-    prevMonthInfo,
-    tutors,
-    schedules,
-    feedbackAssignments,
-    meetings,
-    meetingAttendances,
-    qcRecords,
-    selectedCategory,
-  ]);
+  }, [computePeriodSnapshot, prevMonthInfo, selectedCategory]);
 
   const handleExportExcel = async () => {
     try {
@@ -1082,16 +1188,28 @@ function ManagementDashboard() {
           </div>
 
           <div className="flex flex-col gap-1">
-            <span className="text-[11px] font-medium text-transparent select-none">Export</span>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={handleExportExcel}
-              className="h-9 bg-card border-border text-foreground hover:bg-secondary text-xs font-semibold gap-1.5"
-            >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-muted-foreground" />
-              Export Excel
-            </Button>
+            <span className="text-[11px] font-medium text-transparent select-none">Actions</span>
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={handleRefresh}
+                className="h-9 w-9 bg-card border-border"
+                title="Refresh Data"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={handleExportExcel}
+                className="h-9 bg-card border-border text-foreground hover:bg-secondary text-xs font-semibold gap-1.5"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-muted-foreground" />
+                Export Excel
+              </Button>
+            </div>
           </div>
         </div>
       </div>

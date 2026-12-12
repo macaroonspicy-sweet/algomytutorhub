@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { supabase } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -28,6 +28,7 @@ import {
   ArrowUpDown,
   AlertTriangle,
   Award,
+  RefreshCw,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -54,6 +55,34 @@ const DISCIPLINE_WEIGHT = 0.15;
 // Discipline Sub-weights
 const FEEDBACK_WEIGHT = 0.75;
 const MEETING_WEIGHT = 0.25;
+
+const SCHEDULE_COLUMNS =
+  'lesson_year, lesson_month, lesson_teacher, students_attended, students_raw, students_count, is_conducted, attendance_pct, is_test_group';
+
+const FEEDBACK_COLUMNS =
+  'tutor_name, status, is_done, lesson_number, notes, week_start_date, is_sample';
+
+const getDateBounds = (yearStr, monthStr) => {
+  if (yearStr === 'all') return null;
+  const year = Number(yearStr);
+  if (Number.isNaN(year)) return null;
+
+  if (monthStr === 'all') {
+    return {
+      startDate: `${year}-01-01`,
+      endDate: `${year}-12-31`,
+    };
+  }
+
+  const month = Number(monthStr);
+  if (Number.isNaN(month) || month < 1 || month > 12) return null;
+  const mm = String(month).padStart(2, '0');
+  const lastDay = String(new Date(year, month, 0).getDate()).padStart(2, '0');
+  return {
+    startDate: `${year}-${mm}-01`,
+    endDate: `${year}-${mm}-${lastDay}`,
+  };
+};
 
 const getSortedTokens = (name) => {
   const cleaned = String(name || '')
@@ -239,61 +268,130 @@ export default function TutorMetric() {
 
   const [detailModal, setDetailModal] = useState(null);
 
-  const loadData = async () => {
-    setLoading(true);
+  // Load reference tables once (small tables, avoids repeated fetches on month switch)
+  const loadReferenceData = useCallback(async () => {
     try {
-      let allSched = [];
-      let from = 0;
-      const step = 1000;
-      while (true) {
-        const { data, error } = await supabase
-          .from('BoScheduleRecord')
-          .select('*')
-          .range(from, from + step - 1);
-        if (error) throw error;
-        if (!data || data.length === 0) break;
-        allSched = allSched.concat(data);
-        if (data.length < step) break;
-        from += step;
-      }
-      setSchedules(allSched);
-
-      const [userRes, fbRes, meetRes, attRes, qcRes] = await Promise.all([
+      const [userRes, qcRes, compRes] = await Promise.all([
         supabase.from('CustomUser').select('*'),
-        supabase.from('WeeklyFeedbackAssignment').select('*'),
-        supabase.from('TutorMeeting').select('*'),
-        supabase.from('TutorMeetingAttendance').select('*'),
         supabase.from('QCRecord').select('*'),
+        supabase.from('ComplaintReport').select('*'),
       ]);
 
       if (userRes.error) console.error('CustomUser error:', userRes.error);
-      if (fbRes.error) console.error('WeeklyFeedbackAssignment error:', fbRes.error);
-      if (meetRes.error) console.error('TutorMeeting error:', meetRes.error);
-      if (attRes.error) console.error('TutorMeetingAttendance error:', attRes.error);
       if (qcRes.error) console.error('QCRecord error:', qcRes.error);
 
       setUsers(userRes.data || []);
-      setFeedbackAssignments(fbRes.data || []);
-      setMeetings(meetRes.data || []);
-      setMeetingAttendances(attRes.data || []);
       setQcRecords((qcRes.data || []).filter((q) => !q.is_sample));
+      setComplaints(!compRes.error && Array.isArray(compRes.data) ? compRes.data : []);
+    } catch (err) {
+      console.error('Reference data load error:', err);
+    }
+  }, []);
 
-      const compRes = await supabase.from('ComplaintReport').select('*');
-      if (!compRes.error && Array.isArray(compRes.data)) {
-        setComplaints(compRes.data);
+  // Load heavy transactional tables filtered strictly by selectedYear & selectedMonth
+  const loadPeriodData = useCallback(async () => {
+    setLoading(true);
+    try {
+      const bounds = getDateBounds(selectedYear, selectedMonth);
+
+      const fetchSchedules = async (columns) => {
+        let rows = [];
+        let from = 0;
+        const step = 1000;
+
+        while (true) {
+          let query = supabase
+            .from('BoScheduleRecord')
+            .select(columns)
+            .range(from, from + step - 1);
+
+          if (selectedYear !== 'all') {
+            query = query.eq('lesson_year', Number(selectedYear));
+          }
+          if (selectedMonth !== 'all') {
+            query = query.eq('lesson_month', Number(selectedMonth));
+          }
+
+          const { data, error } = await query;
+          if (error) throw error;
+          if (!data || data.length === 0) break;
+          rows = rows.concat(data);
+          if (data.length < step) break;
+          from += step;
+        }
+        return rows;
+      };
+
+      const fetchFeedbacks = async (columns) => {
+        let query = supabase.from('WeeklyFeedbackAssignment').select(columns);
+        if (bounds) {
+          query = query.or(
+            `week_start_date.is.null,and(week_start_date.gte.${bounds.startDate},week_start_date.lte.${bounds.endDate})`
+          );
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const fetchMeetings = async () => {
+        let query = supabase.from('TutorMeeting').select('id, meeting_date');
+        if (bounds) {
+          query = query
+            .gte('meeting_date', bounds.startDate)
+            .lte('meeting_date', bounds.endDate);
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const [schedData, fbData, meetData] = await Promise.all([
+        fetchSchedules(SCHEDULE_COLUMNS).catch(() => fetchSchedules('*')),
+        fetchFeedbacks(FEEDBACK_COLUMNS).catch(() => fetchFeedbacks('*')),
+        fetchMeetings(),
+      ]);
+
+      setSchedules(schedData);
+      setFeedbackAssignments(fbData);
+      setMeetings(meetData);
+
+      // Only query TutorMeetingAttendance for meetings within the filtered period
+      const meetingIds = meetData.map((m) => m.id).filter(Boolean);
+      if (meetingIds.length > 0) {
+        const { data: attData, error: attErr } = await supabase
+          .from('TutorMeetingAttendance')
+          .select('meeting_id, tutor_name, status')
+          .in('meeting_id', meetingIds);
+
+        if (attErr) {
+          console.error('TutorMeetingAttendance error:', attErr);
+          setMeetingAttendances([]);
+        } else {
+          setMeetingAttendances(attData || []);
+        }
       } else {
-        setComplaints([]);
+        setMeetingAttendances([]);
       }
     } catch (err) {
       toast.error('Failed to load Tutor Metrics', { description: err.message });
     } finally {
       setLoading(false);
     }
-  };
+  }, [selectedYear, selectedMonth]);
 
   useEffect(() => {
-    loadData();
-  }, []);
+    loadReferenceData();
+  }, [loadReferenceData]);
+
+  useEffect(() => {
+    loadPeriodData();
+  }, [loadPeriodData]);
+
+  const handleRefreshAll = () => {
+    loadReferenceData();
+    loadPeriodData();
+  };
 
   const tutorMetricsList = useMemo(() => {
     const tutorGroups = [];
@@ -624,9 +722,14 @@ export default function TutorMetric() {
           </p>
         </div>
 
-        <Button variant="outline" onClick={handleExportExcel} className="gap-2 self-start lg:self-auto">
-          <FileSpreadsheet className="w-4 h-4" /> Export Metrics Excel
-        </Button>
+        <div className="flex items-center gap-2 self-start lg:self-auto">
+          <Button variant="outline" size="icon" onClick={handleRefreshAll} title="Refresh Data">
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          </Button>
+          <Button variant="outline" onClick={handleExportExcel} className="gap-2">
+            <FileSpreadsheet className="w-4 h-4" /> Export Metrics Excel
+          </Button>
+        </div>
       </div>
 
       {/* Filters */}

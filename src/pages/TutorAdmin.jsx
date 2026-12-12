@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { supabase } from '@/lib/supabaseClient';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -80,6 +80,37 @@ const MONTH_NAME_MAP = {
 const FEEDBACK_WEIGHT = 0.75;
 const MEETING_WEIGHT = 0.25;
 const USE_PREV_MONTH_FOR_QC = false;
+
+const SCHEDULE_COLUMNS =
+  'id, lesson_date, lesson_time, lesson_month, lesson_year, lesson_number, lesson_title, group_id, group_title, attendance_pct, students_count, students_raw, students_attended, lesson_teacher, group_type, course, format, is_test_group, is_conducted';
+
+const FEEDBACK_COLUMNS =
+  'id, tutor_name, status, is_sample, lesson_number, notes, is_done, week_start_date, created_date, month, course_name, class_code, class_name';
+
+const QC_COLUMNS =
+  'id, tutor_name, evaluation_score, period, period_month, period_year, record_date, created_date, is_sample';
+
+const getDateBounds = (yearStr, monthStr) => {
+  if (yearStr === 'all') return null;
+  const year = Number(yearStr);
+  if (Number.isNaN(year)) return null;
+
+  if (monthStr === 'all') {
+    return {
+      startDate: `${year}-01-01`,
+      endDate: `${year}-12-31`,
+    };
+  }
+
+  const month = Number(monthStr);
+  if (Number.isNaN(month) || month < 1 || month > 12) return null;
+  const mm = String(month).padStart(2, '0');
+  const lastDay = String(new Date(year, month, 0).getDate()).padStart(2, '0');
+  return {
+    startDate: `${year}-${mm}-01`,
+    endDate: `${year}-${mm}-${lastDay}`,
+  };
+};
 
 // Otomatis menentukan W1 (1-7), W2 (8-14), W3 (15-21), W4 (22-End) dari tanggal hari ini
 const getAutoWeekFromDate = (dateObj = new Date()) => {
@@ -265,7 +296,7 @@ const getCourseLabel = (r) => {
     r.course_title;
   if (direct && String(direct).trim()) return String(direct).trim();
 
-  const label = `${r.group_title || ''} ${r.group_code || ''}`.trim();
+  const label = `${r.group_title || ''} ${r.group_code || ''} ${r.class_code || ''} ${r.class_name || ''}`.trim();
   const match = label.match(/\b(VP|PS|PP|GDJ|GDS|GD|RB|DL|BW|AI|WEB|PY|ME)\b/i);
   if (match) return match[1].toUpperCase();
 
@@ -523,21 +554,55 @@ const formatLessonDatetime = (rawDatetime, isoDate, lessonTime) => {
   return null;
 };
 
+// Lightweight SVG Sparkline (replaces 4 heavy Recharts ResizeObserver instances on KPI cards)
 function MiniSparkline({ data, dataKey = 'value', stroke = '#6366f1' }) {
+  const values = (data || []).map((d) => Number(d?.[dataKey]) || 0);
+  if (values.length === 0) return <div className="w-24 h-11 flex-shrink-0" />;
+
+  const width = 96;
+  const height = 44;
+  const pad = 6;
+  const minVal = Math.min(...values);
+  const maxVal = Math.max(...values);
+  const range = maxVal - minVal || 1;
+
+  const coords = values.map((val, idx) => {
+    const x =
+      values.length === 1
+        ? width / 2
+        : pad + (idx / (values.length - 1)) * (width - pad * 2);
+    const y =
+      maxVal === minVal
+        ? height / 2
+        : height - pad - ((val - minVal) / range) * (height - pad * 2);
+    return { x, y };
+  });
+
+  const pointsAttr = coords.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
   return (
     <div className="w-24 h-11 flex-shrink-0">
-      <ResponsiveContainer width="100%" height="100%">
-        <LineChart data={data}>
-          <Line
-            type="monotone"
-            dataKey={dataKey}
+      <svg viewBox={`0 0 ${width} ${height}`} className="w-full h-full overflow-visible">
+        <polyline
+          fill="none"
+          stroke={stroke}
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          points={pointsAttr}
+        />
+        {coords.map((p, idx) => (
+          <circle
+            key={idx}
+            cx={p.x}
+            cy={p.y}
+            r="2.5"
+            fill="#ffffff"
             stroke={stroke}
-            strokeWidth={2.2}
-            dot={{ r: 2.5, fill: '#fff', stroke, strokeWidth: 2 }}
-            isAnimationActive={false}
+            strokeWidth="2"
           />
-        </LineChart>
-      </ResponsiveContainer>
+        ))}
+      </svg>
     </div>
   );
 }
@@ -637,6 +702,7 @@ export default function TutorAdmin() {
   const [selectedCourse, setSelectedCourse] = useState('all');
   const [selectedTutor, setSelectedTutor] = useState('all');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [showTestGroups, setShowTestGroups] = useState(false);
 
   const [activeTab, setActiveTab] = useState('summary');
@@ -665,44 +731,107 @@ export default function TutorAdmin() {
     }
   };
 
+  // Load period-scoped operational data (BoScheduleRecord, WeeklyFeedbackAssignment, TutorMeeting + Attendance, QCRecord)
   const loadData = async (yearFilter = selectedYear, monthFilter = selectedMonth) => {
     setLoading(true);
     try {
-      let query = supabase
-        .from('BoScheduleRecord')
-        .select(
-          'id, lesson_date, lesson_time, lesson_month, lesson_year, lesson_number, lesson_title, group_id, group_title, attendance_pct, students_count, students_raw, students_attended, lesson_teacher, group_type, course, format, is_test_group, is_conducted',
-          { count: 'exact' }
-        );
+      const bounds = getDateBounds(yearFilter, monthFilter);
 
-      if (yearFilter !== 'all') {
-        query = query.eq('lesson_year', Number(yearFilter));
-      }
-      if (monthFilter !== 'all') {
-        query = query.eq('lesson_month', Number(monthFilter));
-      }
+      const fetchSchedules = async (cols) => {
+        let query = supabase
+          .from('BoScheduleRecord')
+          .select(cols, { count: 'exact' });
 
-      const { data, error, count } = await query.limit(3000);
-      if (error) throw error;
-      if (count !== null) setTotalDbRows(count);
-      setSchedules((data || []).filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
+        if (yearFilter !== 'all') {
+          query = query.eq('lesson_year', Number(yearFilter));
+        }
+        if (monthFilter !== 'all') {
+          query = query.eq('lesson_month', Number(monthFilter));
+        }
 
-      const [fbRes, meetRes, attRes, qcRes] = await Promise.all([
-        supabase.from('WeeklyFeedbackAssignment').select('*'),
-        supabase.from('TutorMeeting').select('*'),
-        supabase.from('TutorMeetingAttendance').select('*'),
-        supabase.from('QCRecord').select('*'),
+        const { data, count, error } = await query.limit(3000);
+        if (error) throw error;
+        return { data: data || [], count };
+      };
+
+      const fetchFeedbacks = async (cols) => {
+        let query = supabase
+          .from('WeeklyFeedbackAssignment')
+          .select(cols)
+          .or('is_sample.is.null,is_sample.eq.false');
+
+        if (bounds) {
+          query = query.or(
+            `week_start_date.is.null,and(week_start_date.gte.${bounds.startDate},week_start_date.lte.${bounds.endDate})`
+          );
+        }
+
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const fetchMeetings = async () => {
+        let query = supabase.from('TutorMeeting').select('id, meeting_date');
+        if (bounds) {
+          query = query
+            .gte('meeting_date', bounds.startDate)
+            .lte('meeting_date', bounds.endDate);
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const fetchQc = async (cols) => {
+        let query = supabase
+          .from('QCRecord')
+          .select(cols)
+          .or('is_sample.is.null,is_sample.eq.false');
+
+        if (yearFilter !== 'all') {
+          if (USE_PREV_MONTH_FOR_QC && monthFilter === '1') {
+            query = query.in('period_year', [Number(yearFilter), Number(yearFilter) - 1]);
+          } else {
+            query = query.eq('period_year', Number(yearFilter));
+          }
+        }
+        if (monthFilter !== 'all' && !USE_PREV_MONTH_FOR_QC) {
+          query = query.eq('period_month', Number(monthFilter));
+        }
+
+        const { data, error } = await query;
+        if (error) throw error;
+        return data || [];
+      };
+
+      const [schedRes, fbData, meetData, qcData] = await Promise.all([
+        fetchSchedules(SCHEDULE_COLUMNS).catch(() => fetchSchedules('*')),
+        fetchFeedbacks(FEEDBACK_COLUMNS).catch(() => fetchFeedbacks('*')),
+        fetchMeetings(),
+        fetchQc(QC_COLUMNS).catch(() => fetchQc('*')),
       ]);
 
-      if (fbRes.error) console.error('WeeklyFeedbackAssignment error:', fbRes.error);
-      if (meetRes.error) console.error('TutorMeeting error:', meetRes.error);
-      if (attRes.error) console.error('TutorMeetingAttendance error:', attRes.error);
-      if (qcRes.error) console.error('QCRecord error:', qcRes.error);
+      if (schedRes.count !== null && schedRes.count !== undefined) {
+        setTotalDbRows(schedRes.count);
+      }
+      setSchedules(schedRes.data.filter((r) => !shouldIgnoreZeroEmptyRecord(r)));
+      setFeedbackAssignments(fbData);
+      setMeetings(meetData);
+      setQcRecords(qcData.filter((q) => !q.is_sample));
 
-      setFeedbackAssignments(fbRes.data || []);
-      setMeetings(meetRes.data || []);
-      setMeetingAttendances(attRes.data || []);
-      setQcRecords((qcRes.data || []).filter((q) => !q.is_sample));
+      const meetingIds = meetData.map((m) => m.id).filter(Boolean);
+      if (meetingIds.length > 0) {
+        const { data: attData, error: attErr } = await supabase
+          .from('TutorMeetingAttendance')
+          .select('meeting_id, tutor_name, status')
+          .in('meeting_id', meetingIds);
+
+        if (attErr) console.error('TutorMeetingAttendance error:', attErr);
+        setMeetingAttendances(attData || []);
+      } else {
+        setMeetingAttendances([]);
+      }
     } catch (err) {
       toast.error('Failed to load Tutor Administration data', { description: err.message });
     } finally {
@@ -1180,6 +1309,7 @@ export default function TutorAdmin() {
   }, [schedules]);
 
   const filteredSchedules = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
     return schedules.filter((r) => {
       if (shouldIgnoreZeroEmptyRecord(r)) return false;
       if (!showTestGroups && r.is_test_group) return false;
@@ -1188,8 +1318,7 @@ export default function TutorAdmin() {
       if (selectedWeek !== 'all' && getWeekBucket(r.lesson_date) !== selectedWeek) return false;
       if (selectedCourse !== 'all' && getCourseLabel(r) !== selectedCourse) return false;
       if (selectedTutor !== 'all' && !isSameTutor(r.lesson_teacher, selectedTutor)) return false;
-      if (search.trim()) {
-        const q = search.toLowerCase();
+      if (q) {
         const hay = `${r.group_title || ''} ${r.group_code || ''} ${r.group_id || ''} ${r.lesson_teacher || ''} ${r.lesson_title || ''} ${getCourseLabel(r)}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -1203,7 +1332,7 @@ export default function TutorAdmin() {
     selectedWeek,
     selectedCourse,
     selectedTutor,
-    search,
+    deferredSearch,
   ]);
 
   const scheduleMetrics = useMemo(() => {
@@ -1368,10 +1497,10 @@ export default function TutorAdmin() {
       }
       if (selectedTutor !== 'all' && !isSameTutor(a.tutor_name, selectedTutor)) return false;
 
-      const rawDate = a.week_start_date || a.due_date || a.lesson_date || a.created_at;
+      const rawDate = a.week_start_date || a.created_date;
       const ymd = extractYearMonthDay(rawDate);
-      const itemYear = a.period_year ? Number(a.period_year) : ymd?.year;
-      const itemMonth = parseMonthNumber(a.period_month) || ymd?.month;
+      const itemYear = ymd?.year;
+      const itemMonth = parseMonthNumber(a.month) || ymd?.month;
 
       if (selectedYear !== 'all' && itemYear && String(itemYear) !== selectedYear) return false;
       if (selectedMonth !== 'all' && itemMonth && String(itemMonth) !== selectedMonth) return false;
@@ -1390,7 +1519,7 @@ export default function TutorAdmin() {
 
     const validMeetingMap = new Map();
     meetings.forEach((m) => {
-      const rawDate = m.meeting_date || m.date || m.created_at;
+      const rawDate = m.meeting_date || m.date || m.created_date || m.created_at;
       const ymd = extractYearMonthDay(rawDate);
       if (!ymd) return;
       if (selectedYear !== 'all' && String(ymd.year) !== selectedYear) return;
@@ -1432,7 +1561,7 @@ export default function TutorAdmin() {
     const weeks = ['W1', 'W2', 'W3', 'W4'];
     const weeklyTrend = weeks.map((wk) => {
       const wFb = filteredFb.filter((a) => {
-        const d = a.week_start_date || a.due_date || a.lesson_date || a.created_at;
+        const d = a.week_start_date || a.created_date;
         return getWeekBucket(d) === wk;
       });
       const wFbPct =
@@ -1506,13 +1635,13 @@ export default function TutorAdmin() {
       const score = Number(q.evaluation_score ?? q.score ?? q.total_score);
       if (Number.isNaN(score)) return false;
 
-      const rawDate = q.evaluation_date || q.lesson_date || q.created_at;
+      const rawDate = q.record_date || q.created_date;
       const ymd = extractYearMonthDay(rawDate);
 
       const qYear =
         (q.period_year ? Number(q.period_year) : null) ||
-        (String(q.period || q.qc_period || '').match(/\b(20\d{2})\b/)?.[1]
-          ? Number(String(q.period || q.qc_period || '').match(/\b(20\d{2})\b/)[1])
+        (String(q.period || '').match(/\b(20\d{2})\b/)?.[1]
+          ? Number(String(q.period || '').match(/\b(20\d{2})\b/)[1])
           : null) ||
         ymd?.year ||
         null;
@@ -1520,17 +1649,12 @@ export default function TutorAdmin() {
       const qMonth =
         parseMonthNumber(q.period_month) ||
         parseMonthNumber(q.period) ||
-        parseMonthNumber(q.qc_period) ||
         ymd?.month ||
         null;
 
       if (targetYear !== null && qYear !== null && qYear !== targetYear) return false;
       if (targetMonth !== null && qMonth !== null && qMonth !== targetMonth) return false;
 
-      const qCourse = getCourseLabel(q);
-      if (selectedCourse !== 'all' && qCourse !== 'Uncategorized' && qCourse !== selectedCourse) {
-        return false;
-      }
       if (selectedTutor !== 'all' && !isSameTutor(q.tutor_name, selectedTutor)) return false;
       return true;
     });
@@ -1543,16 +1667,16 @@ export default function TutorAdmin() {
         : null;
 
     const p1List = filteredQc.filter((q) => {
-      const p = String(q.period || q.qc_period || '').toLowerCase();
+      const p = String(q.period || '').toLowerCase();
       if (p.includes('1') && !p.includes('2') && !p.includes('16')) return true;
-      const ymd = extractYearMonthDay(q.evaluation_date || q.lesson_date || q.created_at);
+      const ymd = extractYearMonthDay(q.record_date || q.created_date);
       return (ymd?.day || 1) <= 15;
     });
 
     const p2List = filteredQc.filter((q) => {
-      const p = String(q.period || q.qc_period || '').toLowerCase();
+      const p = String(q.period || '').toLowerCase();
       if (p.includes('2') || p.includes('16')) return true;
-      const ymd = extractYearMonthDay(q.evaluation_date || q.lesson_date || q.created_at);
+      const ymd = extractYearMonthDay(q.record_date || q.created_date);
       return (ymd?.day || 1) > 15;
     });
 
@@ -1575,7 +1699,7 @@ export default function TutorAdmin() {
       periodTrend,
       records: filteredQc,
     };
-  }, [qcRecords, selectedMonth, selectedYear, selectedCourse, selectedTutor]);
+  }, [qcRecords, selectedMonth, selectedYear, selectedTutor]);
 
   const handleExportExcel = async () => {
     try {
