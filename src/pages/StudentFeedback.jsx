@@ -9,6 +9,8 @@ import {
   Pencil,
   Trash2,
   Star,
+  Eye,
+  FileDown,
   Loader2,
   Search,
   Filter,
@@ -23,20 +25,27 @@ import {
 import ExportDialog from '@/components/export/ExportDialog';
 import { toast } from 'sonner';
 import FeedbackFormDialog from '@/components/feedback/FeedbackFormDialog';
+import FeedbackPDFPreview from '@/components/feedback/FeedbackPDFPreview';
 import DeleteConfirmDialog from '@/components/ui/DeleteConfirmDialog';
 
 const FEEDBACK_COLUMNS = [
   'id',
   'student_name',
   'course_name',
+  'course_category_id',
   'month',
   'class_code',
   'tutor_id',
   'tutor_name',
+  'tutor_photo',
+  'tutor_telegram',
   'created_by_name',
   'created_by_role',
   'point',
   'project_link',
+  'module_topic',
+  'key_result',
+  'new_skills',
   'presence',
   'involvement_difficulty',
   'task_completion',
@@ -58,6 +67,9 @@ export default function StudentFeedback() {
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
+  const [previewRecord, setPreviewRecord] = useState(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [autoDownloadPdf, setAutoDownloadPdf] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
 
   // Search and filter state
@@ -76,7 +88,7 @@ export default function StudentFeedback() {
   const isTutorOnly = currentUser?.role === 'Tutor';
   const isSelfScopedRole = currentUser?.role === 'Tutor' || currentUser?.role === 'Feedback Team';
 
-  // Muat daftar tutor (ringan, hanya 3 kolom) & kategori performa sekali saat mount
+  // Muat daftar tutor (ringan) & kategori performa sekali saat mount
   useEffect(() => {
     if (!currentUser?.id) return;
 
@@ -213,6 +225,16 @@ export default function StudentFeedback() {
     setEditing(r);
     setOpen(true);
   };
+  const handlePreview = (r) => {
+    setAutoDownloadPdf(false);
+    setPreviewRecord(r);
+    setPreviewOpen(true);
+  };
+  const handleDownloadPdf = (r) => {
+    setAutoDownloadPdf(true);
+    setPreviewRecord(r);
+    setPreviewOpen(true);
+  };
 
   const handleDelete = (id) => {
     if (!canDelete) {
@@ -261,7 +283,11 @@ export default function StudentFeedback() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold text-foreground">Student Feedback</h1>
-          <p className="text-muted-foreground text-sm mt-0.5">Select a tutor to view and manage student feedback records</p>
+          <p className="text-muted-foreground text-sm mt-0.5">
+            {isSelfScopedRole
+              ? 'View your student feedback records and download PDF reports'
+              : 'Select a tutor to view and manage student feedback records'}
+          </p>
         </div>
         {!isTutorOnly && (
           <div className="flex flex-wrap gap-2">
@@ -509,26 +535,46 @@ export default function StudentFeedback() {
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1">
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => openEdit(r)}
-                                className="w-8 h-8 p-0 hover:bg-primary/20 hover:text-primary"
-                                title="Edit"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </Button>
+                              {!isTutorOnly && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => openEdit(r)}
+                                  className="w-7 h-7 p-0 hover:bg-primary/20 hover:text-primary"
+                                  title="Edit"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </Button>
+                              )}
                               {canDelete && (
                                 <Button
                                   size="sm"
                                   variant="ghost"
                                   onClick={() => handleDelete(r.id)}
-                                  className="w-8 h-8 p-0 hover:bg-destructive/20 hover:text-destructive"
+                                  className="w-7 h-7 p-0 hover:bg-destructive/20 hover:text-destructive"
                                   title="Delete"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </Button>
                               )}
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => handlePreview(r)}
+                                className="w-7 h-7 p-0 hover:bg-secondary hover:text-foreground"
+                                title="Preview PDF"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => handleDownloadPdf(r)}
+                                className="w-7 h-7 p-0 hover:bg-primary/20 hover:text-primary"
+                                title="Download PDF"
+                              >
+                                <FileDown className="w-3.5 h-3.5" />
+                              </Button>
                             </div>
                           </td>
                         </tr>
@@ -631,6 +677,17 @@ export default function StudentFeedback() {
       />
 
       <FeedbackFormDialog open={open} onOpenChange={setOpen} editing={editing} onSaved={handleSaved} />
+
+      <FeedbackPDFPreview
+        open={previewOpen}
+        onOpenChange={(val) => {
+          setPreviewOpen(val);
+          if (!val) setAutoDownloadPdf(false);
+        }}
+        record={previewRecord}
+        decodePerfValue={decodePerfValue}
+        autoDownload={autoDownloadPdf}
+      />
 
       <DeleteConfirmDialog
         open={!!deleteTarget}
