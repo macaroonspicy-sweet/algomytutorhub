@@ -4,72 +4,153 @@ import { useAppAuth } from '@/lib/AppAuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Plus, Pencil, Trash2, Star, Eye, Loader2, Search, Filter, FileSpreadsheet, ChevronsLeft, ChevronLeft, ChevronRight, ChevronsRight } from 'lucide-react';
+import {
+  Plus,
+  Pencil,
+  Trash2,
+  Star,
+  Loader2,
+  Search,
+  Filter,
+  FileSpreadsheet,
+  ChevronsLeft,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsRight,
+  Users,
+  ExternalLink,
+} from 'lucide-react';
 import ExportDialog from '@/components/export/ExportDialog';
 import { toast } from 'sonner';
 import FeedbackFormDialog from '@/components/feedback/FeedbackFormDialog';
-import FeedbackPDFPreview from '@/components/feedback/FeedbackPDFPreview';
 import DeleteConfirmDialog from '@/components/ui/DeleteConfirmDialog';
+
+const FEEDBACK_COLUMNS = [
+  'id',
+  'student_name',
+  'course_name',
+  'month',
+  'class_code',
+  'tutor_id',
+  'tutor_name',
+  'created_by_name',
+  'created_by_role',
+  'point',
+  'project_link',
+  'presence',
+  'involvement_difficulty',
+  'task_completion',
+  'tutor_note',
+  'record_date',
+  'record_month',
+  'record_year',
+  'created_date',
+].join(', ');
+
+const ITEMS_PER_PAGE = 6;
 
 export default function StudentFeedback() {
   const { currentUser, hasPermission } = useAppAuth();
   const [records, setRecords] = useState([]);
   const [allRecords, setAllRecords] = useState([]);
+  const [tutorList, setTutorList] = useState([]);
   const [perfCategories, setPerfCategories] = useState([]);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(null);
-  const [previewRecord, setPreviewRecord] = useState(null);
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  
+
   // Search and filter state
   const [searchQuery, setSearchQuery] = useState('');
   const [filterCourse, setFilterCourse] = useState('all');
-  const [filterTutor, setFilterTutor] = useState('all');
+  const [selectedTutor, setSelectedTutor] = useState('');
   const [filterMonth, setFilterMonth] = useState('all');
   const [filterRecordMonth, setFilterRecordMonth] = useState('all');
   const [filterRecordYear, setFilterRecordYear] = useState('all');
   const [filterMyOnly, setFilterMyOnly] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
-  const ITEMS_PER_PAGE = 10;
 
   const [deleteTarget, setDeleteTarget] = useState(null);
   const canDelete = hasPermission('student_feedback_delete');
-  const showCreatorInfo = ['Head of Tutor', 'Head of Retention', 'QC Team'].includes(currentUser?.role);
   const isTeamLeader = currentUser?.role === 'Team Leader';
   const isTutorOnly = currentUser?.role === 'Tutor';
+  const isSelfScopedRole = currentUser?.role === 'Tutor' || currentUser?.role === 'Feedback Team';
 
-  useEffect(() => { 
-    if (currentUser?.id) { loadData(); } 
-  }, [currentUser?.id]);
+  // Muat daftar tutor (ringan, hanya 3 kolom) & kategori performa sekali saat mount
+  useEffect(() => {
+    if (!currentUser?.id) return;
 
-  const loadData = async () => {
+    const loadMasterData = async () => {
+      try {
+        const promises = [
+          supabase
+            .from('StudentPerformanceCategory')
+            .select('id, aspect_title, point_1_description, point_2_description, point_3_description, point_4_description, point_5_description, order_index')
+            .order('order_index', { ascending: true }),
+        ];
+
+        if (!isSelfScopedRole) {
+          promises.push(
+            supabase
+              .from('CustomUser')
+              .select('id, full_name, role, is_active')
+              .in('role', ['Tutor', 'Team Leader'])
+              .order('full_name', { ascending: true })
+          );
+        }
+
+        const [perfsRes, usersRes] = await Promise.all(promises);
+        setPerfCategories(perfsRes.data || []);
+
+        if (usersRes?.data) {
+          setTutorList(usersRes.data.filter((u) => u.is_active !== false));
+        }
+      } catch (err) {
+        console.error('Error loading master data:', err.message);
+      }
+    };
+
+    loadMasterData();
+  }, [currentUser?.id, isSelfScopedRole]);
+
+  // Tarik FeedbackRecord HANYA jika role Tutor/Feedback Team atau jika tutor sudah dipilih
+  useEffect(() => {
+    if (!currentUser?.id) return;
+
+    if (isSelfScopedRole) {
+      loadDataByTutor(currentUser.id);
+    } else if (filterMyOnly) {
+      loadDataByTutor(currentUser.id);
+    } else if (selectedTutor) {
+      loadDataByTutor(selectedTutor);
+    } else {
+      setAllRecords([]);
+      setRecords([]);
+    }
+  }, [currentUser?.id, isSelfScopedRole, selectedTutor, filterMyOnly]);
+
+  const loadDataByTutor = async (tutorId) => {
+    if (!tutorId) return;
     setLoading(true);
     try {
-      let feedbackQuery = supabase.from('FeedbackRecord').select('*');
-      
-      if (currentUser?.role === 'Tutor' || currentUser?.role === 'Feedback Team') {
-        feedbackQuery = feedbackQuery.eq('tutor_id', currentUser.id);
-      }
+      const { data: recs, error: recsErr } = await supabase
+        .from('FeedbackRecord')
+        .select(FEEDBACK_COLUMNS)
+        .eq('tutor_id', tutorId)
+        .order('created_date', { ascending: false })
+        .limit(300);
 
-      const { data: recs, error: recsErr } = await feedbackQuery.order('created_date', { ascending: false });
       if (recsErr) throw recsErr;
 
-      const { data: perfs } = await supabase
-        .from('StudentPerformanceCategory')
-        .select('*')
-        .order('order_index', { ascending: true });
-
       const sortedRecs = [...(recs || [])].sort((a, b) => {
-        const timeA = new Date(a.created_date || a.created_at || a.record_date || 0).getTime();
-        const timeB = new Date(b.created_date || b.created_at || b.record_date || 0).getTime();
+        const timeA = new Date(a.created_date || a.record_date || 0).getTime();
+        const timeB = new Date(b.created_date || b.record_date || 0).getTime();
         return timeB - timeA;
       });
 
       setAllRecords(sortedRecs);
       setRecords(sortedRecs);
-      setPerfCategories(perfs || []);
+      setCurrentPage(1);
     } catch (err) {
       console.error('Error loading feedback data:', err.message);
       toast.error('Gagal memuat data feedback: ' + err.message);
@@ -83,60 +164,57 @@ export default function StudentFeedback() {
 
     if (searchQuery.trim()) {
       const query = searchQuery.toLowerCase();
-      filtered = filtered.filter(r => 
-        r.student_name?.toLowerCase().includes(query) ||
-        r.class_code?.toLowerCase().includes(query)
+      filtered = filtered.filter(
+        (r) =>
+          r.student_name?.toLowerCase().includes(query) ||
+          r.class_code?.toLowerCase().includes(query) ||
+          r.course_name?.toLowerCase().includes(query)
       );
     }
 
-    if (filterCourse !== 'all') filtered = filtered.filter(r => r.course_name === filterCourse);
-    if (filterTutor !== 'all') filtered = filtered.filter(r => r.tutor_id === filterTutor);
-    if (filterMonth !== 'all') filtered = filtered.filter(r => String(r.month) === filterMonth);
-    if (filterRecordMonth !== 'all') filtered = filtered.filter(r => String(r.record_month) === filterRecordMonth);
-    if (filterRecordYear !== 'all') filtered = filtered.filter(r => String(r.record_year) === filterRecordYear);
-    if (filterMyOnly) filtered = filtered.filter(r => r.tutor_id === currentUser.id);
-
-    filtered.sort((a, b) => {
-      const timeA = new Date(a.created_date || a.created_at || a.record_date || 0).getTime();
-      const timeB = new Date(b.created_date || b.created_at || b.record_date || 0).getTime();
-      return timeB - timeA;
-    });
+    if (filterCourse !== 'all') filtered = filtered.filter((r) => r.course_name === filterCourse);
+    if (filterMonth !== 'all') filtered = filtered.filter((r) => String(r.month) === filterMonth);
+    if (filterRecordMonth !== 'all') filtered = filtered.filter((r) => String(r.record_month) === filterRecordMonth);
+    if (filterRecordYear !== 'all') filtered = filtered.filter((r) => String(r.record_year) === filterRecordYear);
 
     setRecords(filtered);
     setCurrentPage(1);
-  }, [searchQuery, filterCourse, filterTutor, filterMonth, filterRecordMonth, filterRecordYear, filterMyOnly, allRecords, currentUser]);
+  }, [searchQuery, filterCourse, filterMonth, filterRecordMonth, filterRecordYear, allRecords]);
 
   const totalPages = Math.ceil(records.length / ITEMS_PER_PAGE) || 1;
   const startIndex = (currentPage - 1) * ITEMS_PER_PAGE;
   const endIndex = startIndex + ITEMS_PER_PAGE;
   const paginatedRecords = records.slice(startIndex, endIndex);
 
-  const uniqueCourses = [...new Set(allRecords.map(r => r.course_name).filter(Boolean))];
-  const uniqueTutors = allRecords.filter(r => r.tutor_name && r.tutor_id)
-    .reduce((acc, r) => {
-      if (!acc.find(t => t.id === r.tutor_id)) acc.push({ id: r.tutor_id, name: r.tutor_name });
-      return acc;
-    }, []);
-  const uniqueMonths = [...new Set(allRecords.map(r => r.month).filter(Boolean))];
-  const uniqueRecordYears = [...new Set(allRecords.map(r => r.record_year).filter(Boolean))].sort((a,b) => b - a);
-  const MONTHS_LABEL = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const uniqueCourses = [...new Set(allRecords.map((r) => r.course_name).filter(Boolean))];
+  const uniqueMonths = [...new Set(allRecords.map((r) => r.month).filter(Boolean))];
+  const uniqueRecordYears = [...new Set(allRecords.map((r) => r.record_year).filter(Boolean))].sort((a, b) => b - a);
+  const MONTHS_LABEL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
   const decodePerfValue = (val) => {
     if (!val || !val.includes('::')) return null;
     const parts = val.split('::');
     const aspectKey = parts[0];
-    const pointNum = parseInt(parts[1]);
+    const pointNum = parseInt(parts[1], 10);
     const embeddedDesc = parts.slice(2).join('::');
-    const aspect = perfCategories.find(p => p.aspect_title === aspectKey || p.id === aspectKey);
-    if (!aspect) return null;
+    const aspect = perfCategories.find((p) => p.aspect_title === aspectKey || p.id === aspectKey);
+    if (!aspect) return { pointNum, description: embeddedDesc };
     const desc = embeddedDesc || aspect[`point_${pointNum}_description`] || '';
     return { pointNum, description: desc, aspect };
   };
 
-  const openCreate = () => { setEditing(null); setOpen(true); };
-  const openEdit = (r) => { setEditing(r); setOpen(true); };
+  const activeTutorId = isSelfScopedRole ? currentUser?.id : filterMyOnly ? currentUser?.id : selectedTutor;
 
-  const handleDelete = async (id) => {
+  const openCreate = () => {
+    setEditing(null);
+    setOpen(true);
+  };
+  const openEdit = (r) => {
+    setEditing(r);
+    setOpen(true);
+  };
+
+  const handleDelete = (id) => {
     if (!canDelete) {
       toast.error('Delete not allowed', { description: 'You do not have permission to delete feedback records.' });
       return;
@@ -146,14 +224,10 @@ export default function StudentFeedback() {
 
   const confirmDelete = async () => {
     try {
-      const { error } = await supabase
-        .from('FeedbackRecord')
-        .delete()
-        .eq('id', deleteTarget);
-
+      const { error } = await supabase.from('FeedbackRecord').delete().eq('id', deleteTarget);
       if (error) throw error;
       setDeleteTarget(null);
-      loadData();
+      if (activeTutorId) loadDataByTutor(activeTutorId);
       toast.success('Feedback deleted');
     } catch (err) {
       toast.error('Failed to delete: ' + err.message);
@@ -162,34 +236,32 @@ export default function StudentFeedback() {
 
   const handleSaved = () => {
     setOpen(false);
-    loadData();
+    if (activeTutorId) loadDataByTutor(activeTutorId);
     toast.success(editing ? 'Feedback updated' : 'Feedback created');
   };
-
-  const handlePreview = (r) => { setPreviewRecord(r); setPreviewOpen(true); };
 
   const getPageNumbers = () => {
     const pages = [];
     if (totalPages <= 7) {
       for (let i = 1; i <= totalPages; i++) pages.push(i);
+    } else if (currentPage <= 3) {
+      pages.push(1, 2, 3, 4, 5, '...', totalPages);
+    } else if (currentPage >= totalPages - 2) {
+      pages.push(1, '...', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
     } else {
-      if (currentPage <= 3) {
-        pages.push(1, 2, 3, 4, 5, '...', totalPages);
-      } else if (currentPage >= totalPages - 2) {
-        pages.push(1, '...', totalPages - 4, totalPages - 3, totalPages - 2, totalPages - 1, totalPages);
-      } else {
-        pages.push(1, '...', currentPage - 1, currentPage, currentPage + 1, '...', totalPages);
-      }
+      pages.push(1, '...', currentPage - 1, currentPage, currentPage + 1, '...', totalPages);
     }
     return pages;
   };
+
+  const hasSelectedScope = Boolean(activeTutorId);
 
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold text-foreground">Student Feedback</h1>
-          <p className="text-muted-foreground text-sm mt-0.5">Manage student feedback records</p>
+          <p className="text-muted-foreground text-sm mt-0.5">Select a tutor to view and manage student feedback records</p>
         </div>
         {!isTutorOnly && (
           <div className="flex flex-wrap gap-2">
@@ -203,146 +275,273 @@ export default function StudentFeedback() {
         )}
       </div>
 
+      {/* Filter Bar */}
       <div className="bg-card border border-border rounded-2xl p-4 space-y-3">
         <div className="flex flex-col sm:flex-row gap-3">
+          {!isSelfScopedRole && (
+            <Select
+              value={selectedTutor}
+              onValueChange={(val) => {
+                setFilterMyOnly(false);
+                setSelectedTutor(val);
+              }}
+            >
+              <SelectTrigger className="w-full sm:w-64 border-primary/40 bg-primary/5 font-medium">
+                <SelectValue placeholder="Select Tutor first..." />
+              </SelectTrigger>
+              <SelectContent>
+                {tutorList.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    {t.full_name}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+
           <div className="relative flex-1">
             <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-4 h-4 text-muted-foreground" />
             <Input
-              placeholder="Search by student name or class code..."
+              placeholder="Search by student name, class code, or course..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
+              disabled={!hasSelectedScope}
               className="pl-9"
             />
           </div>
-          <Select value={filterMonth} onValueChange={setFilterMonth}>
+
+          <Select value={filterMonth} onValueChange={setFilterMonth} disabled={!hasSelectedScope}>
             <SelectTrigger className="w-full sm:w-36">
               <SelectValue placeholder="Module Month" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Months</SelectItem>
-              {uniqueMonths.map(m => (
-                <SelectItem key={m} value={String(m)}>Month {m}</SelectItem>
+              {uniqueMonths.map((m) => (
+                <SelectItem key={m} value={String(m)}>
+                  Month {m}
+                </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </div>
 
         <div className="flex flex-col sm:flex-row gap-3">
-          <Select value={filterRecordMonth} onValueChange={setFilterRecordMonth}>
+          <Select value={filterRecordMonth} onValueChange={setFilterRecordMonth} disabled={!hasSelectedScope}>
             <SelectTrigger className="w-full sm:w-40">
               <SelectValue placeholder="Record Month" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Record Months</SelectItem>
               {MONTHS_LABEL.map((m, i) => (
-                <SelectItem key={i+1} value={String(i+1)}>{m}</SelectItem>
+                <SelectItem key={i + 1} value={String(i + 1)}>
+                  {m}
+                </SelectItem>
               ))}
             </SelectContent>
           </Select>
-          <Select value={filterRecordYear} onValueChange={setFilterRecordYear}>
+          <Select value={filterRecordYear} onValueChange={setFilterRecordYear} disabled={!hasSelectedScope}>
             <SelectTrigger className="w-full sm:w-32">
               <SelectValue placeholder="Record Year" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Years</SelectItem>
-              {uniqueRecordYears.map(y => (
-                <SelectItem key={y} value={String(y)}>{y}</SelectItem>
+              {uniqueRecordYears.map((y) => (
+                <SelectItem key={y} value={String(y)}>
+                  {y}
+                </SelectItem>
               ))}
             </SelectContent>
           </Select>
-          <Select value={filterCourse} onValueChange={setFilterCourse}>
+          <Select value={filterCourse} onValueChange={setFilterCourse} disabled={!hasSelectedScope}>
             <SelectTrigger className="w-full sm:flex-1">
               <SelectValue placeholder="Course" />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">All Courses</SelectItem>
-              {uniqueCourses.map(c => (
-                <SelectItem key={c} value={c}>{c}</SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <Select value={filterTutor} onValueChange={setFilterTutor}>
-            <SelectTrigger className="w-full sm:flex-1">
-              <SelectValue placeholder="Tutor" />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectItem value="all">All Tutors</SelectItem>
-              {uniqueTutors.map(t => (
-                <SelectItem key={t.id} value={t.id}>{t.name}</SelectItem>
+              {uniqueCourses.map((c) => (
+                <SelectItem key={c} value={c}>
+                  {c}
+                </SelectItem>
               ))}
             </SelectContent>
           </Select>
         </div>
 
-        {isTeamLeader && (
-          <Button
-            variant={filterMyOnly ? 'default' : 'outline'}
-            size="sm"
-            onClick={() => setFilterMyOnly(v => !v)}
-            className="gap-1.5 w-fit"
-          >
-            <Filter className="w-3.5 h-3.5" /> My Feedback Only
-          </Button>
-        )}
-
-        {(searchQuery || filterCourse !== 'all' || filterTutor !== 'all' || filterMonth !== 'all' || filterRecordMonth !== 'all' || filterRecordYear !== 'all' || filterMyOnly) && (
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <Filter className="w-3 h-3" />
-            <span>{records.length} of {allRecords.length} records shown</span>
-            <Button 
-              size="sm" 
-              variant="ghost" 
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {isTeamLeader && (
+            <Button
+              variant={filterMyOnly ? 'default' : 'outline'}
+              size="sm"
               onClick={() => {
-                setSearchQuery('');
-                setFilterCourse('all');
-                setFilterTutor('all');
-                setFilterMonth('all');
-                setFilterRecordMonth('all');
-                setFilterRecordYear('all');
-                setFilterMyOnly(false);
+                setFilterMyOnly((v) => {
+                  const next = !v;
+                  if (next) setSelectedTutor(currentUser.id);
+                  return next;
+                });
               }}
-              className="h-6 px-2 hover:bg-muted"
+              className="gap-1.5 w-fit"
             >
-              Clear all
+              <Filter className="w-3.5 h-3.5" /> My Feedback Only
             </Button>
-          </div>
-        )}
+          )}
 
-        {records.length > 0 && (
-          <div className="text-xs text-muted-foreground text-center">
-            Showing {startIndex + 1} to {Math.min(endIndex, records.length)} of {records.length} records
-          </div>
-        )}
+          {hasSelectedScope && (searchQuery || filterCourse !== 'all' || filterMonth !== 'all' || filterRecordMonth !== 'all' || filterRecordYear !== 'all') && (
+            <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <Filter className="w-3 h-3" />
+              <span>
+                {records.length} of {allRecords.length} records shown
+              </span>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setSearchQuery('');
+                  setFilterCourse('all');
+                  setFilterMonth('all');
+                  setFilterRecordMonth('all');
+                  setFilterRecordYear('all');
+                }}
+                className="h-6 px-2 hover:bg-muted"
+              >
+                Clear filters
+              </Button>
+            </div>
+          )}
+
+          {hasSelectedScope && records.length > 0 && (
+            <div className="text-xs text-muted-foreground ml-auto">
+              Showing {startIndex + 1} to {Math.min(endIndex, records.length)} of {records.length} records
+            </div>
+          )}
+        </div>
       </div>
 
-      {loading ? (
-        <div className="flex justify-center py-12"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
+      {/* Content Area */}
+      {!hasSelectedScope ? (
+        <div className="bg-card border border-dashed border-border rounded-2xl p-12 text-center space-y-2">
+          <div className="w-10 h-10 rounded-full bg-primary/10 text-primary flex items-center justify-center mx-auto">
+            <Users className="w-5 h-5" />
+          </div>
+          <div className="font-semibold text-foreground text-sm">No tutor selected</div>
+          <p className="text-xs text-muted-foreground max-w-md mx-auto">
+            Choose a tutor from the dropdown above to load their student feedback records.
+          </p>
+        </div>
+      ) : loading ? (
+        <div className="flex justify-center py-12">
+          <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
+        </div>
       ) : (
         <>
-          <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-4">
-            {paginatedRecords.map(r => (
-              <RecordCard
-                key={r.id || r.created_date}
-                record={r}
-                decodePerfValue={decodePerfValue}
-                onEdit={() => openEdit(r)}
-                onDelete={() => handleDelete(r.id)}
-                onPreview={() => handlePreview(r)}
-                canDelete={canDelete}
-                showCreator={showCreatorInfo}
-              />
-            ))}
-            {paginatedRecords.length === 0 && (
-              <div className="col-span-3 bg-card border border-border rounded-2xl p-12 text-center text-muted-foreground">
+          <div className="bg-card border border-border rounded-2xl overflow-hidden">
+            {paginatedRecords.length === 0 ? (
+              <div className="p-12 text-center text-sm text-muted-foreground">
                 {isTutorOnly
                   ? 'No feedback records yet. Please submit your class feedback via the Dashboard.'
-                  : 'No feedback records yet. Click "Add Feedback" to create one.'}
+                  : 'No feedback records found for this tutor.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-secondary/50 border-b border-border">
+                    <tr className="text-left text-xs text-muted-foreground">
+                      <th className="px-4 py-3 font-medium">Student & Class</th>
+                      <th className="px-4 py-3 font-medium">Course</th>
+                      <th className="px-4 py-3 font-medium">Rating</th>
+                      <th className="px-4 py-3 font-medium">Performance</th>
+                      <th className="px-4 py-3 font-medium">Date</th>
+                      <th className="px-4 py-3 font-medium text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {paginatedRecords.map((r) => {
+                      const stars = r.point || 0;
+                      const isSafeProjectLink = /^https?:\/\//i.test((r.project_link || '').trim());
+                      const presDecoded = decodePerfValue(r.presence);
+                      const invDecoded = decodePerfValue(r.involvement_difficulty);
+                      const taskDecoded = decodePerfValue(r.task_completion);
+
+                      return (
+                        <tr key={r.id || r.created_date} className="hover:bg-secondary/30 transition-colors">
+                          <td className="px-4 py-3">
+                            <div className="font-semibold text-foreground">{r.student_name || '—'}</div>
+                            <div className="text-xs text-muted-foreground">{r.class_code || '—'}</div>
+                            {isSafeProjectLink && (
+                              <a
+                                href={r.project_link}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 text-[11px] text-primary hover:underline mt-0.5"
+                              >
+                                Project Link <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="text-foreground">{r.course_name || '—'}</div>
+                            {r.month && <div className="text-xs text-muted-foreground">Month {r.month}</div>}
+                          </td>
+                          <td className="px-4 py-3 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1 font-medium text-foreground">
+                              <Star className="w-3.5 h-3.5 fill-yellow-400 text-yellow-400" />
+                              <span>{stars}/5</span>
+                            </div>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex flex-wrap gap-1">
+                              {presDecoded && <Tag>Presence: {presDecoded.pointNum}</Tag>}
+                              {invDecoded && <Tag>Involvement: {invDecoded.pointNum}</Tag>}
+                              {taskDecoded && <Tag>Task: {taskDecoded.pointNum}</Tag>}
+                              {!presDecoded && r.presence && <Tag>{r.presence}</Tag>}
+                              {!invDecoded && r.involvement_difficulty && <Tag>{r.involvement_difficulty}</Tag>}
+                              {!taskDecoded && r.task_completion && <Tag>{r.task_completion}</Tag>}
+                            </div>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-muted-foreground whitespace-nowrap">
+                            {r.record_date
+                              ? new Date(r.record_date).toLocaleDateString('id-ID', {
+                                  day: 'numeric',
+                                  month: 'short',
+                                  year: 'numeric',
+                                })
+                              : '—'}
+                            <div className="text-[10px]">by {r.created_by_name || r.tutor_name || '—'}</div>
+                          </td>
+                          <td className="px-4 py-3 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => openEdit(r)}
+                                className="w-8 h-8 p-0 hover:bg-primary/20 hover:text-primary"
+                                title="Edit"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                              </Button>
+                              {canDelete && (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  onClick={() => handleDelete(r.id)}
+                                  className="w-8 h-8 p-0 hover:bg-destructive/20 hover:text-destructive"
+                                  title="Delete"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
             )}
           </div>
 
           {totalPages > 1 && (
-            <div className="flex items-center justify-center gap-1.5 py-6">
+            <div className="flex items-center justify-center gap-1.5 py-4">
               <Button
                 variant="outline"
                 size="icon"
@@ -356,7 +555,7 @@ export default function StudentFeedback() {
               <Button
                 variant="outline"
                 size="icon"
-                onClick={() => setCurrentPage(p => Math.max(p - 1, 1))}
+                onClick={() => setCurrentPage((p) => Math.max(p - 1, 1))}
                 disabled={currentPage === 1}
                 className="w-9 h-9 rounded-xl border-border bg-card hover:bg-secondary disabled:opacity-30"
               >
@@ -392,7 +591,7 @@ export default function StudentFeedback() {
               <Button
                 variant="outline"
                 size="icon"
-                onClick={() => setCurrentPage(p => Math.min(p + 1, totalPages))}
+                onClick={() => setCurrentPage((p) => Math.min(p + 1, totalPages))}
                 disabled={currentPage === totalPages}
                 className="w-9 h-9 rounded-xl border-border bg-card hover:bg-secondary disabled:opacity-30"
               >
@@ -424,30 +623,20 @@ export default function StudentFeedback() {
         filters={{
           search: searchQuery,
           course: filterCourse,
-          tutor_id: filterTutor,
+          tutor_id: activeTutorId || 'all',
           month: filterMonth,
           record_month: filterRecordMonth,
           record_year: filterRecordYear,
         }}
       />
 
-      <FeedbackFormDialog
-        open={open}
-        onOpenChange={setOpen}
-        editing={editing}
-        onSaved={handleSaved}
-      />
-
-      <FeedbackPDFPreview
-        open={previewOpen}
-        onOpenChange={setPreviewOpen}
-        record={previewRecord}
-        decodePerfValue={decodePerfValue}
-      />
+      <FeedbackFormDialog open={open} onOpenChange={setOpen} editing={editing} onSaved={handleSaved} />
 
       <DeleteConfirmDialog
         open={!!deleteTarget}
-        onOpenChange={(v) => { if (!v) setDeleteTarget(null); }}
+        onOpenChange={(v) => {
+          if (!v) setDeleteTarget(null);
+        }}
         onConfirm={confirmDelete}
         title="Delete Feedback Record"
         description="Are you sure you want to delete this feedback record? This action cannot be undone."
@@ -456,81 +645,6 @@ export default function StudentFeedback() {
   );
 }
 
-function RecordCard({ record: r, decodePerfValue, onEdit, onDelete, onPreview, canDelete, showCreator }) {
-  const stars = r.point || 0;
-  const isSafeProjectLink = /^https?:\/\//i.test((r.project_link || '').trim());
-
-  const presDecoded = decodePerfValue(r.presence);
-  const invDecoded = decodePerfValue(r.involvement_difficulty);
-  const taskDecoded = decodePerfValue(r.task_completion);
-
-  return (
-    <div className="bg-card border border-border rounded-2xl p-5 space-y-3">
-      <div className="flex items-start justify-between">
-        <div>
-          <div className="font-semibold text-foreground">{r.student_name || '—'}</div>
-          <div className="text-xs text-muted-foreground">{r.tutor_name && `Tutor: ${r.tutor_name}`}</div>
-          <div className="text-xs text-muted-foreground flex items-center gap-1.5 flex-wrap">
-            <span>Created by: {r.created_by_name || r.tutor_name || '—'}</span>
-            {r.created_by_role && r.created_by_role !== 'Tutor' && (
-              <span className="bg-accent/15 text-accent px-1.5 py-0.5 rounded-full text-[10px]">{r.created_by_role}</span>
-            )}
-          </div>
-          {r.course_name && <div className="text-xs text-accent mt-0.5">{r.course_name}{r.month ? ` · Month ${r.month}` : ''}</div>}
-          {r.class_code && <div className="text-xs text-muted-foreground">Class: {r.class_code}</div>}
-          {r.record_date && <div className="text-xs text-muted-foreground">Date: {new Date(r.record_date).toLocaleDateString('id-ID', { day:'numeric', month:'short', year:'numeric' })}</div>}
-        </div>
-        <div className="flex gap-1">
-          <Button size="sm" variant="ghost" onClick={onEdit} className="w-7 h-7 p-0 hover:bg-primary/20 hover:text-primary">
-            <Pencil className="w-3 h-3" />
-          </Button>
-          {canDelete && (
-            <Button size="sm" variant="ghost" onClick={onDelete} className="w-7 h-7 p-0 hover:bg-destructive/20 hover:text-destructive">
-              <Trash2 className="w-3 h-3" />
-            </Button>
-          )}
-        </div>
-      </div>
-
-      <div className="flex items-center gap-1">
-        {[1, 2, 3, 4, 5].map((s) => {
-          const fill = Math.min(Math.max(stars - (s - 1), 0), 1);
-          return (
-            <div key={s} className="relative w-4 h-4">
-              <Star className="w-4 h-4 text-border absolute inset-0" />
-              <div className="absolute inset-0 overflow-hidden" style={{ width: `${fill * 100}%` }}>
-                <Star className="w-4 h-4 fill-yellow-400 text-yellow-400" />
-              </div>
-            </div>
-          );
-        })}
-        <span className="text-xs text-muted-foreground ml-1">{stars}/5</span>
-      </div>
-
-      <div className="flex flex-wrap gap-1">
-        {presDecoded && <Tag>Presence: Point {presDecoded.pointNum}</Tag>}
-        {invDecoded && <Tag>Involvement: Point {invDecoded.pointNum}</Tag>}
-        {taskDecoded && <Tag>Task: Point {taskDecoded.pointNum}</Tag>}
-        {!presDecoded && r.presence && <Tag>{r.presence}</Tag>}
-        {!invDecoded && r.involvement_difficulty && <Tag>{r.involvement_difficulty}</Tag>}
-        {!taskDecoded && r.task_completion && <Tag>{r.task_completion}</Tag>}
-      </div>
-
-      {r.project_link && (
-        isSafeProjectLink ? (
-          <a href={r.project_link} target="_blank" rel="noreferrer" className="text-xs text-accent underline break-all block">{r.project_link}</a>
-        ) : (
-          <span className="text-xs text-muted-foreground break-all block">{r.project_link}</span>
-        )
-      )}
-
-      <Button size="sm" variant="outline" onClick={onPreview} className="w-full gap-1.5 border-border text-xs h-8">
-        <Eye className="w-3 h-3" /> Preview PDF
-      </Button>
-    </div>
-  );
-}
-
 function Tag({ children }) {
-  return <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded-full">{children}</span>;
+  return <span className="text-[11px] bg-primary/10 text-primary px-2 py-0.5 rounded-full">{children}</span>;
 }
