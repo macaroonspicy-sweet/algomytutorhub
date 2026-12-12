@@ -20,7 +20,6 @@ import {
   Gauge,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
-import NotificationBell from '@/components/NotificationBell';
 
 const navItems = [
   { key: 'dashboard', label: 'Dashboard', icon: LayoutDashboard, path: '/', rbac: 'dashboard' },
@@ -310,9 +309,7 @@ export default function Layout() {
           >
             <Menu className="w-4 h-4" />
           </button>
-          <div className="ml-auto">
-            <NotificationBell />
-          </div>
+          {/* NotificationBell sementara dinonaktifkan untuk menghemat kuota Egress Supabase */}
         </header>
 
         <main className="flex-1 overflow-y-auto p-6">
