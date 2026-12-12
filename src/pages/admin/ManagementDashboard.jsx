@@ -250,21 +250,14 @@ function ManagementDashboard() {
   const [selectedCategory, setSelectedCategory] = useState('all');
   const [detailModal, setDetailModal] = useState(null);
 
-  // Load reference tables once (small tables)
+  // Load reference tables once (small user table only)
   const loadReferenceData = useCallback(async () => {
     try {
-      const [userRes, qcRes] = await Promise.all([
-        supabase
-          .from('CustomUser')
-          .select('id, full_name, username, role, taught_courses, is_active, is_sample'),
-        supabase
-          .from('QCRecord')
-          .select(QC_COLUMNS)
-          .then((res) => (res.error ? supabase.from('QCRecord').select('*') : res)),
-      ]);
+      const userRes = await supabase
+        .from('CustomUser')
+        .select('id, full_name, username, role, taught_courses, is_active, is_sample');
 
       if (userRes.error) throw userRes.error;
-      if (qcRes.error) throw qcRes.error;
 
       setTutors(
         (userRes.data || []).filter(
@@ -274,7 +267,6 @@ function ManagementDashboard() {
             ['Tutor', 'Team Leader'].includes(u.role)
         )
       );
-      setQcRecords((qcRes.data || []).filter((q) => !q.is_sample));
     } catch (err) {
       toast.error('Failed to load reference data', { description: err.message });
     }
@@ -346,15 +338,38 @@ function ManagementDashboard() {
         return data || [];
       };
 
-      const [schedData, fbData, meetData] = await Promise.all([
-        fetchSchedules(SCHEDULE_COLUMNS).catch(() => fetchSchedules('*')),
-        fetchFeedbacks(FEEDBACK_COLUMNS).catch(() => fetchFeedbacks('*')),
+      const fetchQc = async (columns) => {
+        let query = supabase.from('QCRecord').select(columns);
+        if (selectedYear !== 'all' && selectedMonth !== 'all') {
+          const curY = Number(selectedYear);
+          const curM = Number(selectedMonth);
+          const prev = getPrevYearMonth(curY, curM);
+          if (prev.year === curY) {
+            query = query.eq('period_year', curY).in('period_month', [curM, prev.month]);
+          } else {
+            query = query.or(
+              `and(period_year.eq.${curY},period_month.eq.${curM}),and(period_year.eq.${prev.year},period_month.eq.${prev.month})`
+            );
+          }
+        } else if (selectedYear !== 'all') {
+          query = query.eq('period_year', Number(selectedYear));
+        }
+        const { data, error } = await query;
+        if (error) throw error;
+        return (data || []).filter((q) => !q.is_sample);
+      };
+
+      const [schedData, fbData, meetData, qcData] = await Promise.all([
+        fetchSchedules(SCHEDULE_COLUMNS),
+        fetchFeedbacks(FEEDBACK_COLUMNS),
         fetchMeetings(),
+        fetchQc(QC_COLUMNS),
       ]);
 
       setSchedules(schedData);
       setFeedbackAssignments(fbData);
       setMeetings(meetData);
+      setQcRecords(qcData);
 
       const meetingIds = meetData.map((m) => m.id).filter(Boolean);
       if (meetingIds.length > 0) {

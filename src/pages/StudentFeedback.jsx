@@ -10,7 +10,6 @@ import {
   Trash2,
   Star,
   Eye,
-  FileDown,
   Loader2,
   Search,
   Filter,
@@ -69,7 +68,6 @@ export default function StudentFeedback() {
   const [editing, setEditing] = useState(null);
   const [previewRecord, setPreviewRecord] = useState(null);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [autoDownloadPdf, setAutoDownloadPdf] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
 
   // Search and filter state
@@ -226,12 +224,6 @@ export default function StudentFeedback() {
     setOpen(true);
   };
   const handlePreview = (r) => {
-    setAutoDownloadPdf(false);
-    setPreviewRecord(r);
-    setPreviewOpen(true);
-  };
-  const handleDownloadPdf = (r) => {
-    setAutoDownloadPdf(true);
     setPreviewRecord(r);
     setPreviewOpen(true);
   };
@@ -562,18 +554,9 @@ export default function StudentFeedback() {
                                 variant="ghost"
                                 onClick={() => handlePreview(r)}
                                 className="w-7 h-7 p-0 hover:bg-secondary hover:text-foreground"
-                                title="Preview PDF"
+                                title="Preview & Download PDF"
                               >
                                 <Eye className="w-3.5 h-3.5" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => handleDownloadPdf(r)}
-                                className="w-7 h-7 p-0 hover:bg-primary/20 hover:text-primary"
-                                title="Download PDF"
-                              >
-                                <FileDown className="w-3.5 h-3.5" />
                               </Button>
                             </div>
                           </td>
@@ -680,13 +663,9 @@ export default function StudentFeedback() {
 
       <FeedbackPDFPreview
         open={previewOpen}
-        onOpenChange={(val) => {
-          setPreviewOpen(val);
-          if (!val) setAutoDownloadPdf(false);
-        }}
+        onOpenChange={setPreviewOpen}
         record={previewRecord}
         decodePerfValue={decodePerfValue}
-        autoDownload={autoDownloadPdf}
       />
 
       <DeleteConfirmDialog

@@ -806,10 +806,10 @@ export default function TutorAdmin() {
       };
 
       const [schedRes, fbData, meetData, qcData] = await Promise.all([
-        fetchSchedules(SCHEDULE_COLUMNS).catch(() => fetchSchedules('*')),
-        fetchFeedbacks(FEEDBACK_COLUMNS).catch(() => fetchFeedbacks('*')),
+        fetchSchedules(SCHEDULE_COLUMNS),
+        fetchFeedbacks(FEEDBACK_COLUMNS),
         fetchMeetings(),
-        fetchQc(QC_COLUMNS).catch(() => fetchQc('*')),
+        fetchQc(QC_COLUMNS),
       ]);
 
       if (schedRes.count !== null && schedRes.count !== undefined) {
