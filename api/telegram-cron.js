@@ -69,10 +69,10 @@ export default async function handler(req, res) {
     let weeklyReminderSent = false;
     const previews = [];
 
-    // 1. Task reminders (due today or tomorrow)
+    // 1. Task reminders (kolom spesifik, due today or tomorrow)
     const { data: tasks } = await supabase
       .from('TutorTask')
-      .select('*')
+      .select('id, title, category, deadline, status, assigned_tutor_id, assigned_tutor_name, last_reminder_date')
       .not('status', 'in', '("completed","cancelled")')
       .in('deadline', [todayStr, tomorrowStr]);
 
@@ -123,11 +123,18 @@ export default async function handler(req, res) {
       }
     }
 
-    // 2. Monthly Student Feedback reminders (excluding completed, done_overdue, and rescheduled)
-    const { data: feedbacks } = await supabase
+    // 2. Monthly Student Feedback reminders (kolom spesifik + filter tanggal server-side)
+    let fbQuery = supabase
       .from('WeeklyFeedbackAssignment')
-      .select('*')
+      .select('id, tutor_id, tutor_name, class_name, class_code, course_name, week_end_date, status, is_done, last_reminder_date')
+      .eq('is_done', false)
       .not('status', 'in', '("completed","done_overdue","rescheduled")');
+
+    if (!isTestSingleTutor) {
+      fbQuery = fbQuery.in('week_end_date', [todayStr, tomorrowStr]);
+    }
+
+    const { data: feedbacks } = await fbQuery;
 
     const pendingFeedbacks = (feedbacks || []).filter((fb) => {
       if (fb.is_done) return false;

@@ -47,7 +47,7 @@ export default async function handler(req, res) {
     const isSunday = nowMyt.getDay() === 0;
     const todayStr = nowMyt.toISOString().slice(0, 10);
 
-    // 1. Fetch active tutors
+    // 1. Fetch active tutors (hanya kolom yang dibutuhkan)
     const { data: users } = await supabase
       .from('CustomUser')
       .select('id, full_name, username, telegram_chat_id, telegram_username, is_active, status');
@@ -68,11 +68,18 @@ export default async function handler(req, res) {
       }
     });
 
-    // 2. Fetch unfinished Monthly Student Feedback assignments (excluding Done & Rescheduled)
-    const { data: assignments, error: fbErr } = await supabase
+    // 2. Fetch hanya assignment yang belum selesai (hemat egress, tanpa select('*'))
+    let fbQuery = supabase
       .from('WeeklyFeedbackAssignment')
-      .select('*');
+      .select('id, tutor_id, tutor_name, class_name, class_code, course_name, week_end_date, status, is_done')
+      .eq('is_done', false)
+      .not('status', 'in', '("completed","done","done_overdue","rescheduled")');
 
+    if (!isTestSingleTutor) {
+      fbQuery = fbQuery.lte('week_end_date', todayStr);
+    }
+
+    const { data: assignments, error: fbErr } = await fbQuery;
     if (fbErr) throw fbErr;
 
     const pendingByTutor = new Map();
@@ -83,7 +90,6 @@ export default async function handler(req, res) {
         item.is_done === true || ['completed', 'done', 'done_overdue'].includes(status);
       const isRescheduled = status === 'rescheduled';
 
-      // Skip completed or rescheduled feedback
       if (isDone || isRescheduled) return;
 
       if (!isTestSingleTutor) {
@@ -122,7 +128,7 @@ export default async function handler(req, res) {
           `Hi <b>${tutorName}</b>, you still have unfinished <b>Monthly Student Feedback</b> for the following class(es):\n\n` +
           `${classListLines}\n\n` +
           `Please make sure no monthly feedback is left behind and submit before <b>11:59 PM</b>. Thank you! 🙏\n` +
-          `🔗 https://algomytutorhub.vercel.app/weekly-feedback`;
+          `👉 https://algomytutorhub.vercel.app/weekly-feedback`;
 
         const chatTarget = overrideChatId || userObj?.telegram_chat_id;
         const sendRes = await sendTelegramMessage(chatTarget, feedbackMsg, dryRun);
